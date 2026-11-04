@@ -8,10 +8,11 @@ using viewer::skeleton::Matrix;
 using viewer::skeleton::Skeleton;
 
 struct CharacterFrame { Vec3 right, forward, up; };
+enum class Kind { Fixed, Hinge, Ball };
 struct Limits
 {
-    bool hinge = false;
-    float lower = -5, upper = 5, swing = 5; // Degrees; swing is the cone half-angle.
+    Kind kind = Kind::Fixed;
+    float lower = 0, upper = 0, swing = 0; // Degrees; swing is the cone half-angle.
 };
 struct Setup
 {

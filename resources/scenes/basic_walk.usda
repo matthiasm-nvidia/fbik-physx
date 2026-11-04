@@ -8,6 +8,28 @@
     endTimeCode = 480
     timeCodesPerSecond = 60
 )
+
+# Shared, non-rendered definition; each pile box is an independent rigid body.
+class Xform "PileBox" (
+    prepend apiSchemas = ["PhysicsRigidBodyAPI", "PhysicsMassAPI"]
+)
+{
+    double3 xformOp:translate = (0, 0, 0)
+    float xformOp:rotateY = 0
+    uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateY"]
+    bool physics:rigidBodyEnabled = true
+    float physics:mass = 0.8
+    def Cube "Geometry" (
+        prepend apiSchemas = ["PhysicsCollisionAPI"]
+    )
+    {
+        double size = 1
+        double3 xformOp:scale = (0.4, 0.28, 0.36)
+        uniform token[] xformOpOrder = ["xformOp:scale"]
+        color3f[] primvars:displayColor = [(0.12, 0.48, 0.68)]
+    }
+}
+
 def Xform "World"
 {
     def Camera "Camera"
@@ -85,6 +107,207 @@ def Xform "World"
             double3 xformOp:scale = (0.6, 0.3, 0.3)
             uniform token[] xformOpOrder = ["xformOp:scale"]
             color3f[] primvars:displayColor = [(0.9, 0.35, 0.08)]
+        }
+    }
+
+    # A broad base and staggered upper layers form a loose pile across the walk.
+    # Small gaps and yaw variation let the boxes settle without initial overlap.
+    def Xform "BoxPile"
+    {
+        def Xform "Box01" (prepend inherits = </PileBox>)
+        {
+            double3 xformOp:translate = (-1.2, 0.15, -0.96)
+            float xformOp:rotateY = -12
+        }
+        def Xform "Box02" (prepend inherits = </PileBox>)
+        {
+            double3 xformOp:translate = (-1.2, 0.15, -0.48)
+            float xformOp:rotateY = 7
+        }
+        def Xform "Box03" (prepend inherits = </PileBox>)
+        {
+            double3 xformOp:translate = (-1.2, 0.15, 0)
+            float xformOp:rotateY = -5
+        }
+        def Xform "Box04" (prepend inherits = </PileBox>)
+        {
+            double3 xformOp:translate = (-1.2, 0.15, 0.48)
+            float xformOp:rotateY = 11
+        }
+        def Xform "Box05" (prepend inherits = </PileBox>)
+        {
+            double3 xformOp:translate = (-1.2, 0.15, 0.96)
+            float xformOp:rotateY = 0
+        }
+        def Xform "Box06" (prepend inherits = </PileBox>)
+        {
+            double3 xformOp:translate = (-0.7, 0.15, -0.96)
+            float xformOp:rotateY = -12
+        }
+        def Xform "Box07" (prepend inherits = </PileBox>)
+        {
+            double3 xformOp:translate = (-0.7, 0.15, -0.48)
+            float xformOp:rotateY = 7
+        }
+        def Xform "Box08" (prepend inherits = </PileBox>)
+        {
+            double3 xformOp:translate = (-0.7, 0.15, 0)
+            float xformOp:rotateY = -5
+        }
+        def Xform "Box09" (prepend inherits = </PileBox>)
+        {
+            double3 xformOp:translate = (-0.7, 0.15, 0.48)
+            float xformOp:rotateY = 11
+        }
+        def Xform "Box10" (prepend inherits = </PileBox>)
+        {
+            double3 xformOp:translate = (-0.7, 0.15, 0.96)
+            float xformOp:rotateY = 0
+        }
+        def Xform "Box11" (prepend inherits = </PileBox>)
+        {
+            double3 xformOp:translate = (-0.2, 0.15, -0.96)
+            float xformOp:rotateY = -12
+        }
+        def Xform "Box12" (prepend inherits = </PileBox>)
+        {
+            double3 xformOp:translate = (-0.2, 0.15, -0.48)
+            float xformOp:rotateY = 7
+        }
+        def Xform "Box13" (prepend inherits = </PileBox>)
+        {
+            double3 xformOp:translate = (-0.2, 0.15, 0)
+            float xformOp:rotateY = -5
+        }
+        def Xform "Box14" (prepend inherits = </PileBox>)
+        {
+            double3 xformOp:translate = (-0.2, 0.15, 0.48)
+            float xformOp:rotateY = 11
+        }
+        def Xform "Box15" (prepend inherits = </PileBox>)
+        {
+            double3 xformOp:translate = (-0.2, 0.15, 0.96)
+            float xformOp:rotateY = 0
+        }
+        def Xform "Box16" (prepend inherits = </PileBox>)
+        {
+            double3 xformOp:translate = (0.3, 0.15, -0.96)
+            float xformOp:rotateY = -12
+        }
+        def Xform "Box17" (prepend inherits = </PileBox>)
+        {
+            double3 xformOp:translate = (0.3, 0.15, -0.48)
+            float xformOp:rotateY = 7
+        }
+        def Xform "Box18" (prepend inherits = </PileBox>)
+        {
+            double3 xformOp:translate = (0.3, 0.15, 0)
+            float xformOp:rotateY = -5
+        }
+        def Xform "Box19" (prepend inherits = </PileBox>)
+        {
+            double3 xformOp:translate = (0.3, 0.15, 0.48)
+            float xformOp:rotateY = 11
+        }
+        def Xform "Box20" (prepend inherits = </PileBox>)
+        {
+            double3 xformOp:translate = (0.3, 0.15, 0.96)
+            float xformOp:rotateY = 0
+        }
+        def Xform "Box21" (prepend inherits = </PileBox>)
+        {
+            double3 xformOp:translate = (0.8, 0.15, -0.96)
+            float xformOp:rotateY = -12
+        }
+        def Xform "Box22" (prepend inherits = </PileBox>)
+        {
+            double3 xformOp:translate = (0.8, 0.15, -0.48)
+            float xformOp:rotateY = 7
+        }
+        def Xform "Box23" (prepend inherits = </PileBox>)
+        {
+            double3 xformOp:translate = (0.8, 0.15, 0)
+            float xformOp:rotateY = -5
+        }
+        def Xform "Box24" (prepend inherits = </PileBox>)
+        {
+            double3 xformOp:translate = (0.8, 0.15, 0.48)
+            float xformOp:rotateY = 11
+        }
+        def Xform "Box25" (prepend inherits = </PileBox>)
+        {
+            double3 xformOp:translate = (0.8, 0.15, 0.96)
+            float xformOp:rotateY = 0
+        }
+        def Xform "Box26" (prepend inherits = </PileBox>)
+        {
+            double3 xformOp:translate = (-0.95, 0.46, -0.48)
+            float xformOp:rotateY = -12
+        }
+        def Xform "Box27" (prepend inherits = </PileBox>)
+        {
+            double3 xformOp:translate = (-0.95, 0.46, 0)
+            float xformOp:rotateY = 7
+        }
+        def Xform "Box28" (prepend inherits = </PileBox>)
+        {
+            double3 xformOp:translate = (-0.95, 0.46, 0.48)
+            float xformOp:rotateY = -5
+        }
+        def Xform "Box29" (prepend inherits = </PileBox>)
+        {
+            double3 xformOp:translate = (-0.45, 0.46, -0.48)
+            float xformOp:rotateY = 11
+        }
+        def Xform "Box30" (prepend inherits = </PileBox>)
+        {
+            double3 xformOp:translate = (-0.45, 0.46, 0)
+            float xformOp:rotateY = 0
+        }
+        def Xform "Box31" (prepend inherits = </PileBox>)
+        {
+            double3 xformOp:translate = (-0.45, 0.46, 0.48)
+            float xformOp:rotateY = -12
+        }
+        def Xform "Box32" (prepend inherits = </PileBox>)
+        {
+            double3 xformOp:translate = (0.05, 0.46, -0.48)
+            float xformOp:rotateY = 7
+        }
+        def Xform "Box33" (prepend inherits = </PileBox>)
+        {
+            double3 xformOp:translate = (0.05, 0.46, 0)
+            float xformOp:rotateY = -5
+        }
+        def Xform "Box34" (prepend inherits = </PileBox>)
+        {
+            double3 xformOp:translate = (0.05, 0.46, 0.48)
+            float xformOp:rotateY = 11
+        }
+        def Xform "Box35" (prepend inherits = </PileBox>)
+        {
+            double3 xformOp:translate = (0.55, 0.46, -0.48)
+            float xformOp:rotateY = 0
+        }
+        def Xform "Box36" (prepend inherits = </PileBox>)
+        {
+            double3 xformOp:translate = (0.55, 0.46, 0)
+            float xformOp:rotateY = -12
+        }
+        def Xform "Box37" (prepend inherits = </PileBox>)
+        {
+            double3 xformOp:translate = (0.55, 0.46, 0.48)
+            float xformOp:rotateY = 7
+        }
+        def Xform "Box38" (prepend inherits = </PileBox>)
+        {
+            double3 xformOp:translate = (-0.45, 0.77, 0)
+            float xformOp:rotateY = -5
+        }
+        def Xform "Box39" (prepend inherits = </PileBox>)
+        {
+            double3 xformOp:translate = (0.05, 0.77, 0)
+            float xformOp:rotateY = 11
         }
     }
 }

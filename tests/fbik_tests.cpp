@@ -6,6 +6,7 @@
 #include <geometry/PxCapsuleGeometry.h>
 #include <extensions/PxD6Joint.h>
 #include <map>
+#include <set>
 #include "AnimationPlayer.h"
 #include "Skinning.h"
 #include "PhysicsSimulation.h"
@@ -15,6 +16,7 @@
 #include <ovphysx/experimental/OvStageOutput.hpp>
 #include <filesystem>
 #include <iostream>
+#include <limits>
 #include <cmath>
 #include <stdexcept>
 #include <algorithm>
@@ -24,6 +26,22 @@ void require(bool value,const char *message) { if (!value) throw std::runtime_er
 void check(ovphysx_result_t r)
 {
     if (r.status!=OVPHYSX_API_SUCCESS) { const auto e=ovphysx_get_last_error();throw std::runtime_error(std::string(e.ptr,e.length)); }
+}
+// Bulk selection is a caller operation; the module API only changes one character.
+void setAllModes(fbik::Module &module, fbik::Mode mode, ovstage_ordinal_t &ordinal, viewer::PhysicsSimulation *physics = nullptr)
+{
+    std::set<std::string> paths;
+    for (const auto &c : module.characters()) paths.insert(c.characterPath);
+    for (const auto &path : paths) {
+        const auto previous = ordinal;
+        module.setCharacterMode(path, mode, ordinal);
+        if (physics && ordinal != previous) physics->applyControlChanges(ordinal);
+    }
+}
+bool allInMode(const fbik::Module &module, fbik::Mode mode)
+{
+    return std::all_of(module.characters().begin(), module.characters().end(),
+        [&](const auto &c) { return module.characterMode(c.characterPath) == mode; });
 }
 void testCapsuleOverlap()
 {
@@ -98,7 +116,7 @@ void testJointFrames()
         const Vec3 lower=Mat33(Quat(angle,axis))*upper;
         const std::vector<sk::Matrix> bones={{Mat33(Identity),Vec3(Zero)},{Mat33(Identity),upper},{Mat33(Identity),upper+lower}};
         const auto setup=fbik::joints::setup(limb,bones,frame,1);
-        require(setup.limits.hinge,"Knee/elbow not recognized as hinge");
+        require(setup.limits.kind==fbik::joints::Kind::Hinge,"Knee/elbow not recognized as hinge");
         require((setup.parentFrame.column0-axis).magnitude()<1e-5,"Hinge sign or straight-pose fallback is wrong");
         const Quat relative(setup.parentFrame.getTranspose()*setup.childFrame);
         require(std::abs(2*std::atan2(relative.x,relative.w)-angle)<1e-5,"Initial hinge bend was reset to zero");
@@ -117,20 +135,21 @@ void testJointFrames()
     const Vec3 upper(1,0,0),lower=Mat33(Quat(.4f,axis))*upper;
     const std::vector<sk::Matrix> bent={{Mat33(Identity),Vec3(Zero)},{Mat33(Identity),upper},{Mat33(Identity),upper+lower}};
     require((fbik::joints::setup(limb,bent,frame,1).parentFrame.column0-axis).magnitude()<1e-5,"Measured elbow bend plane was ignored");
-    struct BallCase { const char *parent,*child; int twist,swing; };
-    for (const auto &c:std::vector<BallCase>{
-            {"Chest","LeftShoulder",5,5},{"Chest","Clavicle",5,5},{"LeftShoulder","LeftArm",60,100},
-            {"Chest","RIGHT_UPPER_ARM",60,100},{"LeftArm","LeftArmTwist",5,5},{"LeftArm","LeftUpperArmHelper",5,5},
-            {"Spine1","Spine2",5,5},{"Spine2","Chest",5,5},{"Chest","Torso",5,5},{"Chest","Neck",5,5},
-            {"Neck","hEaD",20,30},{"Head","EyeHelper",5,5},{"LeftForeArm","LeftHand",5,5},
-            {"LeftShin","LeftFoot",5,5},{"LeftFoot","LeftToeBase",5,5},{"Root","RightAnkle",5,5},
-            {"Hips","LeftLeg",30,60},{"Hips","RIGHT_UP_LEG",30,60},{"LeftLeg","LeftUpperLegHelper",5,5},
-            {"ArmAncestor/Chest","Internal",5,5},{"ArmAncestor/Chest","LeftArm",60,100},
-            {"LegAncestor/Hips","RightLeg",30,60},{"LegAncestor/Hips","PelvisHelper",5,5}}) {
+    struct JointCase { const char *parent,*child; int twist,swing; };
+    for (const auto &c:std::vector<JointCase>{
+            {"Chest","LeftShoulder",0,0},{"Chest","Clavicle",0,0},{"LeftShoulder","LeftArm",60,100},
+            {"Chest","RIGHT_UPPER_ARM",60,100},{"LeftArm","LeftArmTwist",0,0},{"LeftArm","LeftUpperArmHelper",0,0},
+            {"Spine1","Spine2",0,0},{"Spine2","Chest",0,0},{"Chest","Torso",0,0},{"Chest","Neck",0,0},
+            {"Neck","hEaD",20,30},{"Head","EyeHelper",0,0},{"LeftForeArm","LeftHand",0,0},
+            {"LeftShin","LeftFoot",0,0},{"LeftFoot","LeftToeBase",0,0},{"Root","RightAnkle",0,0},
+            {"Hips","LeftLeg",30,60},{"Hips","RIGHT_UP_LEG",30,60},{"LeftLeg","LeftUpperLegHelper",0,0},
+            {"ArmAncestor/Chest","Internal",0,0},{"ArmAncestor/Chest","LeftArm",60,100},
+            {"LegAncestor/Hips","RightLeg",30,60},{"LegAncestor/Hips","PelvisHelper",0,0}}) {
         limb.names[0]=c.parent;limb.names[1]=std::string(c.parent)+"/"+c.child;
         const auto setup=fbik::joints::setup(limb,bent,frame,1);
-        require(!setup.limits.hinge && setup.limits.lower==-c.twist && setup.limits.upper==c.twist &&
-                setup.limits.swing==c.swing,"Wrong anatomical ball-joint limits");
+        require(setup.limits.kind==(c.swing ? fbik::joints::Kind::Ball : fbik::joints::Kind::Fixed) &&
+                setup.limits.lower==-c.twist && setup.limits.upper==c.twist &&
+                setup.limits.swing==c.swing,"Wrong anatomical joint kind or limits");
     }
     std::cout << "Character frames, signed hinge axes, bent-pose zero and anatomical limit presets passed.\n";
 }
@@ -151,7 +170,7 @@ struct Scene
              "points", "skel:skeleton", "skel:animationSource", "skel:joints", "primvars:skel:geomBindTransform",
              "primvars:skel:jointIndices", "primvars:skel:jointWeights", "primvars:skel:jointIndices:indices",
              "primvars:skel:jointWeights:indices", "primvars:skel:skinningMethod", "skel:blendShapeTargets",
-             "fbik:joint", "fbik:skeleton", "fbik:swingLimit", "fbik:quasiStatic", "fbik:followBody"}) properties.push_back(st::str(name));
+             "fbik:joint", "fbik:skeleton", "fbik:swingLimit", "fbik:jointLimitsEnabled", "fbik:quasiStatic", "fbik:followBody", "fbik:followCharacter"}) properties.push_back(st::str(name));
         selector.property_predicate=ovstage_population_property_predicate_has_name(properties.data(), properties.size());
         const ovx_string_t metadata[]={st::str("interpolation"),st::str("elementSize")};
         selector.property_metadata_paths=metadata;selector.property_metadata_path_count=2;
@@ -304,7 +323,7 @@ void testJointDamping(const std::filesystem::path &root)
         try { module.init(scene.stage,scene.ordinal,.3f,-1); }
         catch (const std::runtime_error &) { rejected=true; }
         require(rejected && scene.ordinal==before,"Invalid damping changed the initialized scene");
-        module.setMode(fbik::Mode::Ragdoll,scene.ordinal);
+        setAllModes(module, fbik::Mode::Ragdoll, scene.ordinal);
         Physics physics;ovphysx_create_args args=OVPHYSX_CREATE_ARGS_DEFAULT;
         check(ovphysx_create_instance(&args,&physics.handle));check(ovphysx_attach_ovstage(physics.handle,scene.stage,scene.ordinal));
         check(ovphysx_step_sync(physics.handle,1.f/60));
@@ -416,6 +435,95 @@ void testAngularLimits(const std::filesystem::path &root)
     }
     std::cout << "Hinge limits, positive/negative twist, circular swing cones and reset passed.\n";
 }
+void testJointLimitBake(const std::filesystem::path &root)
+{
+    namespace sk=viewer::skeleton;
+    using namespace MeshTools;
+    // Compare isolated generated joints with identical poses, without contacts or gravity.
+    for (const bool swing:{false,true}) {
+        Scene scene;scene.load(root/"tests/data/joint_limits_bake.usda");
+        fbik::Module module;module.init(scene.stage,scene.ordinal,.3f,0);
+        const auto setup=st::read(scene.stage,scene.ordinal,{"physics:body0","physics:body1",
+            "physics:localPos0","physics:localPos1","physics:localRot0","physics:localRot1","omni:fabric:worldMatrix"});
+        const auto frame=[&](const st::Prim &joint,int side) {
+            const auto &p=joint.at("physics:localPos"+std::to_string(side)).numbers;
+            const auto &q=joint.at("physics:localRot"+std::to_string(side)).numbers;
+            return sk::Matrix(Mat33(Quat(float(q[0]),float(q[1]),float(q[2]),float(q[3]))),
+                              Vec3(float(p[0]),float(p[1]),float(p[2])));
+        };
+        setAllModes(module,fbik::Mode::Ragdoll,scene.ordinal);
+        for (int run=0;run<2;++run) {
+            viewer::PhysicsSimulation physics(scene.stage,scene.ordinal);
+            std::vector<std::string> paths;
+            std::vector<fbik::Matrix4> poses;
+            for (const std::string name:{"Ball","Hinge","FreeBall","FreeHinge"}) {
+                const bool hinge=name.find("Hinge")!=std::string::npos;
+                const auto &joint=setup.at("/World/"+name+"/__FbikBoneColliders/Skeleton_0/Attachment_1");
+                const auto &parent=joint.at("physics:body0").paths[0],&child=joint.at("physics:body1").paths[0];
+                const auto world0=sk::world(setup.at(parent));
+                const bool ballSwing=swing && !hinge;
+                const float angle=hinge ? 150.f : ballSwing ? 120.f : 90.f;
+                const sk::Matrix rotation(Mat33(Quat(angle*Pi/180,ballSwing ? Vec3(0,1,1).normalized() : Vec3(1,0,0))),Vec3(Zero));
+                const auto world1=world0*frame(joint,0)*rotation*sk::inverse(frame(joint,1));
+                const auto character=sk::world(setup.at("/World/"+name));
+                paths.push_back(parent);paths.push_back(child);
+                poses.push_back(sk::packed(sk::inverse(character)*world0));
+                poses.push_back(sk::packed(sk::inverse(character)*world1));
+            }
+            st::Query query;query.init(scene.stage,paths);
+            query.writeTransforms(++scene.ordinal,poses);st::seal(scene.stage,scene.ordinal);st::hierarchy(scene.stage,scene.ordinal);
+            physics.applyControlChanges(scene.ordinal);
+            physics.shoot({100,100,100},{1,0,0},scene.ordinal); // Population changes must retain baked limits.
+            for (int tick=0;tick<120;++tick) physics.step(scene.ordinal);
+            const auto state=st::read(scene.stage,scene.ordinal,{"omni:fabric:worldMatrix"});
+            for (const std::string name:{"Ball","Hinge","FreeBall","FreeHinge"}) {
+                const bool hinge=name.find("Hinge")!=std::string::npos;
+                const bool enabled=name.rfind("Free",0)!=0;
+                const auto &joint=setup.at("/World/"+name+"/__FbikBoneColliders/Skeleton_0/Attachment_1");
+                const auto a=sk::world(state.at(joint.at("physics:body0").paths[0]))*frame(joint,0);
+                const auto b=sk::world(state.at(joint.at("physics:body1").paths[0]))*frame(joint,1);
+                const auto relative=sk::inverse(a)*b;
+                const bool ballSwing=swing && !hinge;
+                const float angle=(ballSwing ? std::acos(std::clamp(relative.A.column0.x,-1.f,1.f)) :
+                    std::atan2(relative.A.column1.z,relative.A.column1.y))*180/Pi;
+                const float released=hinge ? 150.f : ballSwing ? 120.f : 90.f;
+                const float limit=hinge ? 120.f : ballSwing ? 100.f : 60.f;
+                std::cout << name << (ballSwing ? " swing" : " twist") << " limits=" << enabled << " angle=" << angle << '\n';
+                const float lower=hinge || ballSwing ? 0 : -limit;
+                require(enabled ? angle>=lower-1 && angle<=limit+1 : std::abs(angle-released)<.1f,
+                        "Baked joint limits did not control the simulated angular range");
+                require((a.b-b.b).magnitude()<.001,"Disabling angular limits separated joint anchors");
+                if (hinge) require(relative.A.column0.x>.9999f,"Disabling limits removed the hinge axis lock");
+            }
+            physics.stop(scene.ordinal);
+        }
+    }
+    std::cout << "Per-character baked angular limits, hinge axes and connected anchors passed.\n";
+    Scene scene;scene.load(root/"resources/scenes/joint_limits.usda");
+    fbik::Module module;
+    for (int bake=0;bake<2;++bake) {
+        const auto stats=module.init(scene.stage,scene.ordinal);
+        require(stats.characters==2 && stats.capsules==46 && stats.joints==44,
+                "Joint limits demo must contain exactly two complete SOMA characters");
+        const auto state=st::read(scene.stage,scene.ordinal,{"usd-prim-type","fbik:swingLimit","physics:lowerLimit"});
+        size_t cones[2]={},hinges[2]={},fixed[2]={};
+        for (const auto &[path,prim]:state) {
+            const bool free=path.rfind("/World/WithoutLimits/",0)==0;
+            if (!free && path.rfind("/World/WithLimits/",0)!=0) continue;
+            cones[free]+=prim.count("fbik:swingLimit");
+            const auto &type=sk::get(prim,"usd-prim-type").token;
+            if (type=="PhysicsFixedJoint") ++fixed[free];
+            if (type=="PhysicsRevoluteJoint") {
+                ++hinges[free];
+                const auto &bounds=sk::get(prim,"physics:lowerLimit").numbers;
+                require(free ? bounds.empty() || !std::isfinite(bounds[0]) : !bounds.empty() && std::isfinite(bounds[0]),
+                        "Demo hinge bounds disagree with its character's bake setting");
+            }
+        }
+        require(cones[0]==5 && cones[1]==0 && hinges[0]==4 && hinges[1]==4 && fixed[0]==13 && fixed[1]==13,
+                "Demo bake settings changed fixed joints or leaked angular limits between characters");
+    }
+}
 void testSomaJointSetup(const std::filesystem::path &root)
 {
     namespace sk=viewer::skeleton;
@@ -458,18 +566,41 @@ void testSomaJointSetup(const std::filesystem::path &root)
                     "SOMA knee limit permits forward bending instead of backward bending");
         }
         else {
-            int twist=5,swing=5;
+            int twist=0,swing=0;
             if(name=="leftarm" || name=="rightarm") { twist=60;swing=100; }
             else if(name=="leftleg" || name=="rightleg") { twist=30;swing=60; }
             else if(name=="head") { twist=20;swing=30; }
-            require(prim.at("limit:rotX:physics:low").numbers[0]==-twist &&
-                    prim.at("limit:rotX:physics:high").numbers[0]==twist &&
-                    prim.at("fbik:swingLimit").numbers[0]==swing,"Wrong generated SOMA joint limits");
-            if(twist==5) ++internal;else ++mobile;
+            if(swing==0) {
+                ++internal;
+                require(sk::get(prim,"usd-prim-type").token=="PhysicsFixedJoint",
+                        "Internal SOMA connections must be fixed joints");
+                require(sk::get(prim,"fbik:swingLimit").numbers.empty(),"Fixed joint acquired a swing cone");
+            }
+            else {
+                ++mobile;
+                require(prim.at("limit:rotX:physics:low").numbers[0]==-twist &&
+                        prim.at("limit:rotX:physics:high").numbers[0]==twist &&
+                        prim.at("fbik:swingLimit").numbers[0]==swing,"Wrong generated SOMA joint limits");
+            }
         }
     }
     require(knees==2 && internal==13 && mobile==5,"SOMA joint classification missed bones");
-    std::cout << "SOMA has 13 tightly limited internal joints, five mobile ball joints and two backward-bending knees.\n";
+    setAllModes(module, fbik::Mode::Ragdoll, scene.ordinal);
+    Physics physics;ovphysx_create_args args=OVPHYSX_CREATE_ARGS_DEFAULT;
+    check(ovphysx_create_instance(&args,&physics.handle));
+    check(ovphysx_attach_ovstage(physics.handle,scene.stage,scene.ordinal));
+    check(ovphysx_step_sync(physics.handle,1.f/60));
+    for(const auto &[path,prim]:state) if(sk::get(prim,"usd-prim-type").token=="PhysicsFixedJoint") {
+        void *pointer=nullptr;
+        check(ovphysx_get_physx_ptr(physics.handle,{path.c_str(),path.size()},OVPHYSX_PHYSX_TYPE_JOINT,&pointer));
+        // This SDK realizes USD fixed joints as D6 constraints with all axes locked.
+        auto *joint=pointer ? static_cast<physx::PxJoint*>(pointer)->is<physx::PxD6Joint>() : nullptr;
+        require(joint!=nullptr,"Fixed attachment has no native constraint");
+        for(int axis=0;axis<6;++axis)
+            require(joint->getMotion(physx::PxD6Axis::Enum(axis))==physx::PxD6Motion::eLOCKED,
+                    "Fixed attachment has an unlocked native axis");
+    }
+    std::cout << "SOMA has 13 fixed internal joints, five mobile ball joints and two backward-bending knees.\n";
 }
 void testDirectRagdollStart(const std::filesystem::path &root)
 {
@@ -479,7 +610,7 @@ void testDirectRagdollStart(const std::filesystem::path &root)
     const auto stats=module.init(scene.stage,scene.ordinal);
     require(stats.capsules==23 && stats.joints==22,"SOMA capsule topology changed");
     const auto reference=viewer::sampleAnimation(scene.stage,scene.ordinal,0,module.characters());
-    module.setMode(fbik::Mode::Ragdoll,scene.ordinal);
+    setAllModes(module, fbik::Mode::Ragdoll, scene.ordinal);
     std::vector<fbik::Pose> previous;
     for (int run=0;run<2;++run) {
         // No preceding Kinematic step: enabled native joints need initialization.
@@ -549,9 +680,9 @@ void testQuasiStatic(const std::filesystem::path &root)
         fbik::Module module;module.init(scene.stage,scene.ordinal);
         const auto reference=viewer::sampleAnimation(scene.stage,scene.ordinal,0,module.characters());
         const auto targets=module.updateTargets(reference);
-        module.setMode(fbik::Mode::QuasiStatic,scene.ordinal);
+        setAllModes(module, fbik::Mode::QuasiStatic, scene.ordinal);
         const auto sameOrdinal=scene.ordinal;
-        module.setMode(fbik::Mode::QuasiStatic,scene.ordinal);
+        setAllModes(module, fbik::Mode::QuasiStatic, scene.ordinal);
         require(scene.ordinal==sameOrdinal,"Repeated quasi static selection wrote controls");
         viewer::PhysicsSimulation physics(scene.stage,scene.ordinal);
         const auto checkMode=[&](bool quasiStatic,bool follow) {
@@ -574,16 +705,16 @@ void testQuasiStatic(const std::filesystem::path &root)
         checkMode(true,false);
         for(int frame=0;frame<60;++frame) physics.step(scene.ordinal);
         checkPose(reference);
-        module.setMode(fbik::Mode::Ragdoll,scene.ordinal);physics.applyControlChanges(scene.ordinal);
+        setAllModes(module, fbik::Mode::Ragdoll, scene.ordinal, &physics);
         checkMode(false,false);
         for(int frame=0;frame<15;++frame) physics.step(scene.ordinal);
         const auto falling=module.readPoses(reference,scene.ordinal);
         require(falling[0].bones[0][13]<reference[0].bones[0][13]-.1,"Ragdoll failed to restore gravity");
-        module.setMode(fbik::Mode::QuasiStatic,scene.ordinal);physics.applyControlChanges(scene.ordinal);
+        setAllModes(module, fbik::Mode::QuasiStatic, scene.ordinal, &physics);
         checkMode(true,false);
         for(int frame=0;frame<30;++frame) physics.step(scene.ordinal);
         checkPose(falling);
-        module.setMode(fbik::Mode::Kinematic,scene.ordinal);physics.applyControlChanges(scene.ordinal);
+        setAllModes(module, fbik::Mode::Kinematic, scene.ordinal, &physics);
         checkMode(false,true);
         physics.setKinematicTargets(targets,scene.ordinal);physics.step(scene.ordinal);
         checkPose(reference);
@@ -640,10 +771,9 @@ void testRagdoll(const std::filesystem::path &root)
     physics.setKinematicTargets(targets,scene.ordinal);
     physics.step(scene.ordinal);
     for (int run=0;run<2;++run) {
-        module.setMode(fbik::Mode::Ragdoll,scene.ordinal);
-        physics.applyControlChanges(scene.ordinal);
+        setAllModes(module, fbik::Mode::Ragdoll, scene.ordinal, &physics);
         const auto modeOrdinal=scene.ordinal;
-        module.setMode(fbik::Mode::Ragdoll,scene.ordinal);
+        setAllModes(module, fbik::Mode::Ragdoll, scene.ordinal);
         require(scene.ordinal==modeOrdinal,"Repeated mode should not write or reset velocities");
         const auto before=module.readPoses(reference,scene.ordinal);
         for(size_t i=0;i<before.size();++i) for(size_t j=0;j<before[i].bones.size();++j)
@@ -694,8 +824,7 @@ void testRagdoll(const std::filesystem::path &root)
             const auto &m=state.at(t.path).at("omni:fabric:worldMatrix").numbers;
             require(m[13]>.05 && m[13]<2,"Ragdoll failed to settle on the environment");
         }
-        module.setMode(fbik::Mode::Kinematic,scene.ordinal);
-        physics.applyControlChanges(scene.ordinal);
+        setAllModes(module, fbik::Mode::Kinematic, scene.ordinal, &physics);
         physics.setKinematicTargets(targets,scene.ordinal);
         for(int i=0;i<4;++i) physics.step(scene.ordinal);
         const auto restored=module.readPoses(reference,scene.ordinal);
@@ -704,9 +833,9 @@ void testRagdoll(const std::filesystem::path &root)
                                           "Returning to Kinematic failed to restore/hold targets");
     }
     physics.stop(scene.ordinal);
-    module.setMode(fbik::Mode::Ragdoll,scene.ordinal);
+    setAllModes(module, fbik::Mode::Ragdoll, scene.ordinal);
     const auto repeat=module.init(scene.stage,scene.ordinal);
-    require(module.mode()==fbik::Mode::Kinematic && repeat.joints==stats.joints,"Reinit did not reset mode and joints");
+    require(allInMode(module, fbik::Mode::Kinematic) && repeat.joints==stats.joints,"Reinit did not reset mode and joints");
     std::cout << "Ragdoll transitions, joint anchors, skipped bones, collision filtering and floor contact passed.\n";
 }
 void testCollapsedBones(const std::filesystem::path &root)
@@ -775,7 +904,7 @@ void testCollapsedBones(const std::filesystem::path &root)
     require(targets.size()==12 && reference[0].bones.size()==23,"Visual and collision skeleton sizes are incorrect");
     for(size_t i=0;i<targets.size();++i)
         require(targets[i].local==initialTargets[i].local,"Finger/face animation changed a physics target");
-    module.setMode(fbik::Mode::Ragdoll,scene.ordinal);
+    setAllModes(module, fbik::Mode::Ragdoll, scene.ordinal);
     // Publish deterministic body output with rotation and translation, so the test
     // detects frozen world transforms as well as overwritten descendant local angles.
     const sk::Matrix delta(rotation,{.3f,-.4f,.2f});
@@ -806,6 +935,113 @@ void testCollapsedBones(const std::filesystem::path &root)
             repeat.capsules==stats.capsules,"Reinit changed collapsed topology");
     std::cout << "Hand/head capsule aggregation, name fallback, helpers and preserved descendant angles passed.\n";
 }
+void testCharacterResponse(const std::filesystem::path &root)
+{
+    namespace sk=viewer::skeleton;
+    using namespace MeshTools;
+    const auto gains=fbik::PoseResponse{100,.5f}.driveSettings();
+    require(gains.stiffness==100 && gains.damping==10,"Damping ratio did not convert to drive gains");
+    require(fbik::PoseResponse{0,1}.driveSettings().damping==0,"Zero response retained damping");
+    Scene scene;scene.load(root/"tests/data/pose_response.usda");
+    fbik::Module module;const auto stats=module.init(scene.stage,scene.ordinal);
+    require(stats.characters==4 && stats.capsules==3,"Response fixture needs three bodies and a bodyless character");
+    const auto reference=viewer::sampleAnimation(scene.stage,scene.ordinal,0,module.characters());
+    const auto initial=module.updateTargets(reference);
+    setAllModes(module, fbik::Mode::Follow, scene.ordinal);
+    viewer::PhysicsSimulation physics(scene.stage,scene.ordinal);
+    physics.setFollowTargets(initial,true);
+    const std::string paths[]={"/World/Soft","/World/Medium","/World/Stiff"};
+    const float stiffness[]={25,400,1600};
+    std::string bodies[3];
+    for(size_t k=0;k<3;++k) {
+        physics.setCharacterResponse(paths[k],{stiffness[k],1});
+        for(const auto &target:initial) if(target.path.rfind(paths[k]+"/",0)==0) bodies[k]=target.path;
+        require(!bodies[k].empty(),"Missing character response body");
+    }
+    for(const auto &bad:std::vector<fbik::PoseResponse>{{-1,1},{1,-1},
+            {std::numeric_limits<float>::quiet_NaN(),1},{1,std::numeric_limits<float>::infinity()},
+            {std::numeric_limits<float>::max(),std::numeric_limits<float>::max()}}) {
+        bool rejected=false;
+        try { physics.setCharacterResponse(paths[0],bad); }
+        catch(const std::runtime_error &) { rejected=true; }
+        require(rejected,"Invalid per-character response was accepted");
+    }
+    bool unknown=false;
+    try { physics.setCharacterResponse("/World/Missing",{}); }
+    catch(const std::runtime_error &) { unknown=true; }
+    require(unknown,"Unknown response character was accepted");
+    unknown=false;
+    try { physics.clearCharacterResponse("/World/Missing"); }
+    catch(const std::runtime_error &) { unknown=true; }
+    require(unknown,"Unknown clear-response character was accepted");
+    bool bodyless=false;
+    try { physics.setCharacterResponse("/World/Empty",{}); }
+    catch(const std::runtime_error &) { bodyless=true; }
+    require(bodyless,"Bodyless character accepted a physics response");
+    // A scene-default change must not replace explicit character responses.
+    physics.setFollowSettings({900,60});
+    auto targets=initial;
+    for(auto &target:targets) {
+        const auto rest=sk::unpacked(target.world);
+        target.world=sk::packed(sk::Matrix(Mat33(Quat(.5f,Vec3(0,0,1)))*rest.A,rest.b+Vec3(.3f,0,0)));
+    }
+    physics.setFollowTargets(targets,true);
+    for(int i=0;i<5;++i) physics.step(scene.ordinal);
+    const auto state=st::read(scene.stage,scene.ordinal,{"omni:fabric:worldMatrix"});
+    float motion[3],rotation[3];
+    for(size_t k=0;k<3;++k) {
+        const auto actual=sk::world(state.at(bodies[k]));
+        auto target=std::find_if(initial.begin(),initial.end(),[&](const auto &t) { return t.path==bodies[k]; });
+        const auto rest=sk::unpacked(target->world);
+        motion[k]=actual.b.x-rest.b.x;
+        Quat q(rest.A.getTranspose()*actual.A);q.normalize();
+        rotation[k]=2*std::acos(std::clamp(std::abs(q.w),0.f,1.f));
+    }
+    require(motion[0]>0 && motion[1]>motion[0]*1.5f && motion[2]>motion[1]*1.2f,
+            "Character overrides did not independently control linear tracking");
+    require(rotation[0]>0 && rotation[1]>rotation[0]*1.5f && rotation[2]>rotation[1]*1.2f,
+            "Character overrides did not independently control angular tracking");
+    // Settings change only gains; do not rewind or teleport bodies or advance time.
+    const auto before=scene.ordinal;
+    physics.setCharacterResponse(paths[0],{25,.8f});
+    require(scene.ordinal==before && st::read(scene.stage,scene.ordinal,{"omni:fabric:worldMatrix"}).at(bodies[0]).at("omni:fabric:worldMatrix").numbers==
+            state.at(bodies[0]).at("omni:fabric:worldMatrix").numbers,"Changing response altered the current pose/time");
+    physics.setCharacterResponse(paths[0],{25,1});
+    physics.setFollowTargets(initial,true);
+    for(int i=0;i<180;++i) physics.step(scene.ordinal);
+    // Equal simultaneous projectiles distinguish resistance to an actual impact.
+    for(size_t k=0;k<3;++k) physics.shoot({-.8f,2.5f,float(k)*3},{1,0,0},scene.ordinal);
+    float peak[3]={};
+    for(int frame=0;frame<120;++frame) {
+        physics.step(scene.ordinal);
+        const auto poses=st::read(scene.stage,scene.ordinal,{"omni:fabric:worldMatrix"});
+        for(size_t k=0;k<3;++k) {
+            const float x=sk::world(poses.at(bodies[k])).b.x;
+            require(std::isfinite(x),"Impact produced a nonfinite character pose");
+            peak[k]=std::max(peak[k],x);
+        }
+    }
+    std::cout << "Per-character impact deflection (25/400/1600): " << peak[0] << ", " << peak[1] << ", " << peak[2] << " m\n";
+    require(peak[0]>.02f && peak[0]>peak[1]*1.3f && peak[1]>peak[2]*1.1f,
+            "Softer character did not deform more under the same projectile impact");
+    physics.stop(scene.ordinal);
+    // Clear restores the fallback; zero response removes both spring and damping.
+    viewer::PhysicsSimulation restarted(scene.stage,scene.ordinal);
+    restarted.setFollowTargets(initial,true);
+    restarted.setFollowSettings({400,40});
+    restarted.setCharacterResponse(paths[0],{1600,1});restarted.clearCharacterResponse(paths[0]);
+    restarted.setCharacterResponse(paths[2],{0,1});
+    targets=initial;for(auto &t:targets) t.world[12]+=.3;
+    restarted.setFollowTargets(targets,true);
+    for(int i=0;i<15;++i) restarted.step(scene.ordinal);
+    const auto cleared=st::read(scene.stage,scene.ordinal,{"omni:fabric:worldMatrix"});
+    const auto a=sk::world(cleared.at(bodies[0])).b,b=sk::world(cleared.at(bodies[1])).b,c=sk::world(cleared.at(bodies[2])).b;
+    require(a.x>.1 && std::abs(a.x-b.x)<1e-4,"Clearing override did not restore scene fallback");
+    require(std::abs(c.x)<1e-4,"Zero stiffness retained animation drive forces");
+    require(allInMode(module, fbik::Mode::Follow),"Zero stiffness changed the character mode");
+    restarted.stop(scene.ordinal);
+}
+
 void testFollow(const std::filesystem::path &root)
 {
     namespace sk=viewer::skeleton;
@@ -815,7 +1051,7 @@ void testFollow(const std::filesystem::path &root)
     const auto reference=viewer::sampleAnimation(scene.stage,scene.ordinal,0,module.characters());
     const auto initial=module.updateTargets(reference);
     require(initial.size()==1,"Follow fixture must have one capsule");
-    module.setMode(fbik::Mode::Follow,scene.ordinal);
+    setAllModes(module, fbik::Mode::Follow, scene.ordinal);
     viewer::PhysicsSimulation physics(scene.stage,scene.ordinal);
     physics.setFollowTargets(initial,true);
     const auto pose=[&](const std::string &path) {
@@ -886,14 +1122,14 @@ void testFollow(const std::filesystem::path &root)
     require((body().b-rest.b).magnitude()<.01,"Follow failed to recover after a dynamic impact");
     // Ragdoll releases the actual pose and disables all animation springs.
     const auto release=body();
-    module.setMode(fbik::Mode::Ragdoll,scene.ordinal);physics.applyControlChanges(scene.ordinal);
+    setAllModes(module, fbik::Mode::Ragdoll, scene.ordinal, &physics);
     require((body().b-release.b).magnitude()<1e-6,"Ragdoll entry snapped the followed pose");
     step(30);
     require(body().b.y<release.b.y-.8,"Follow drive or disabled gravity leaked into ragdoll");
-    module.setMode(fbik::Mode::Follow,scene.ordinal);physics.applyControlChanges(scene.ordinal);
+    setAllModes(module, fbik::Mode::Follow, scene.ordinal, &physics);
     physics.setFollowTargets(initial,true);step(120);
     require((body().b-rest.b).magnitude()<.01,"Re-entering Follow failed to recover from ragdoll");
-    module.setMode(fbik::Mode::Kinematic,scene.ordinal);physics.applyControlChanges(scene.ordinal);
+    setAllModes(module, fbik::Mode::Kinematic, scene.ordinal, &physics);
     physics.setKinematicTargets(initial,scene.ordinal);step(1);
     require((body().b-rest.b).magnitude()<.001,"Kinematic mode failed after Follow");
     physics.stop(scene.ordinal);
@@ -907,7 +1143,7 @@ void testFollowHierarchy(const std::filesystem::path &root)
     Scene scene;scene.load(root/"tests/data/ragdoll.usda");
     fbik::Module module;module.init(scene.stage,scene.ordinal);
     const auto reference=viewer::sampleAnimation(scene.stage,scene.ordinal,0,module.characters());
-    module.setMode(fbik::Mode::Follow,scene.ordinal);
+    setAllModes(module, fbik::Mode::Follow, scene.ordinal);
     for(int run=0;run<2;++run) {
         viewer::PhysicsSimulation physics(scene.stage,scene.ordinal);
         physics.setFollowTargets(module.updateTargets(reference),true);
@@ -981,6 +1217,371 @@ void testWalkAnimation(const std::filesystem::path &root)
     require(stopped.bones==end.bones,"Held end pose is not stationary");
 }
 
+void testModeVelocityPolicy(const std::filesystem::path &root)
+{
+    Scene scene;
+    scene.load(root / "tests/data/pose_response.usda");
+    fbik::Module module;
+    module.init(scene.stage, scene.ordinal);
+    setAllModes(module, fbik::Mode::Follow, scene.ordinal);
+    const auto reference=viewer::sampleAnimation(scene.stage,scene.ordinal,0,module.characters());
+    const auto targets=module.updateTargets(reference);
+    Physics physics;
+    ovphysx_create_args args=OVPHYSX_CREATE_ARGS_DEFAULT;
+    check(ovphysx_create_instance(&args,&physics.handle));
+    check(ovphysx_attach_ovstage(physics.handle,scene.stage,scene.ordinal));
+    check(ovphysx_step_sync(physics.handle,1.f/60));
+    physx::PxRigidDynamic *hit=nullptr, *other=nullptr;
+    for(const auto &target:targets) {
+        void *pointer=nullptr;
+        check(ovphysx_get_physx_ptr(physics.handle,{target.path.c_str(),target.path.size()},OVPHYSX_PHYSX_TYPE_ACTOR,&pointer));
+        auto *body=static_cast<physx::PxRigidActor *>(pointer)->is<physx::PxRigidDynamic>();
+        if(module.characterForBody(target.path)=="/World/Soft") hit=body;
+        if(module.characterForBody(target.path)=="/World/Medium") other=body;
+    }
+    require(hit && other,"Velocity test has no character bodies");
+    const physx::PxVec3 linear(3,1,2), angular(.5f,2,1), untouched(1,2,3);
+    hit->setLinearVelocity(linear); hit->setAngularVelocity(angular);
+    other->setLinearVelocity(untouched);
+    const auto change=[&](fbik::Mode mode,fbik::VelocityPolicy policy) {
+        module.setCharacterMode("/World/Soft",mode,scene.ordinal,policy);
+        ovstage_ordinal_range_t range{};range.end_ordinal=scene.ordinal;
+        check(ovphysx_update_from_ovstage(physics.handle,range));
+    };
+    change(fbik::Mode::Ragdoll,fbik::VelocityPolicy::Preserve);
+    require((hit->getLinearVelocity()-linear).magnitude()<1e-6f &&
+            (hit->getAngularVelocity()-angular).magnitude()<1e-6f,
+            "Impact transition discarded linear or angular velocity");
+    require((other->getLinearVelocity()-untouched).magnitude()<1e-6f,
+            "Impact transition changed another character's velocity");
+    change(fbik::Mode::Follow,fbik::VelocityPolicy::Reset);
+    require(hit->getLinearVelocity().magnitude()<1e-6f && hit->getAngularVelocity().magnitude()<1e-6f,
+            "Explicit reset policy did not clear velocity");
+    require((other->getLinearVelocity()-untouched).magnitude()<1e-6f,
+            "Reset policy changed another character's velocity");
+    std::cout << "Per-character impact velocity preservation and explicit reset passed.\n";
+}
+
+void testProjectileContacts(const std::filesystem::path &root)
+{
+    Scene scene;
+    scene.load(root / "tests/data/pose_response.usda");
+    fbik::Module module;
+    module.init(scene.stage, scene.ordinal);
+    setAllModes(module, fbik::Mode::Follow, scene.ordinal);
+    viewer::PhysicsSimulation physics(scene.stage, scene.ordinal);
+    const auto shot = physics.shoot({-1, 2.5f, 0}, {1, 0, 0}, scene.ordinal);
+    bool hit = false;
+    for (int frame = 0; frame < 20; ++frame) {
+        physics.step(scene.ordinal);
+        for (const auto &contact : physics.contacts()) {
+            const auto other = contact.body0 == shot ? contact.body1 : contact.body1 == shot ? contact.body0 : std::string{};
+            if (module.characterForBody(other) == "/World/Soft") hit = true;
+        }
+    }
+    require(hit, "Projectile contact report did not identify the struck character");
+    require(physics.isProjectile(shot) && !physics.isProjectile("/World/Soft"), "Projectile registry confused a character and a shot");
+    physics.stop(scene.ordinal);
+    require(!physics.isProjectile(shot) && physics.contacts().empty(), "Stopped simulation retained projectile contacts");
+    std::cout << "Projectile contact identity and cleanup passed.\n";
+}
+
+void testCharacterModes(const std::filesystem::path &root)
+{
+    Scene scene;
+    scene.load(root / "tests/data/pose_response.usda");
+    fbik::Module module;
+    module.init(scene.stage, scene.ordinal);
+    const auto before = scene.ordinal;
+    bool rejected = false;
+    try { module.setCharacterMode("/World/Missing", fbik::Mode::Ragdoll, scene.ordinal); }
+    catch (const std::exception &) { rejected = true; }
+    require(rejected && scene.ordinal == before, "Unknown character changed mode state");
+    module.setCharacterMode("/World/Soft", fbik::Mode::Follow, scene.ordinal);
+    require(module.characterMode("/World/Soft") == fbik::Mode::Follow &&
+            module.characterMode("/World/Medium") == fbik::Mode::Kinematic &&
+            module.characterMode("/World/Stiff") == fbik::Mode::Kinematic,
+            "Changing one character changed another character's mode");
+    const auto same = scene.ordinal;
+    module.setCharacterMode("/World/Soft", fbik::Mode::Follow, scene.ordinal);
+    require(scene.ordinal == same, "Repeated character mode should be a no-op");
+    module.setCharacterMode("/World/Medium", fbik::Mode::Ragdoll, scene.ordinal);
+    const auto state = st::read(scene.stage, scene.ordinal,
+        {"fbik:skeleton", "physics:kinematicEnabled", "physxRigidBody:disableGravity"});
+    size_t checked = 0;
+    for (const auto &[path, prim] : state) {
+        const auto owner = module.characterForBody(path);
+        if (owner.empty()) continue;
+        const bool kinematic = prim.at("physics:kinematicEnabled").numbers[0] != 0;
+        const bool noGravity = prim.at("physxRigidBody:disableGravity").numbers[0] != 0;
+        require(kinematic == (owner == "/World/Stiff"), "Per-character body mode was not authored");
+        require(noGravity == (owner == "/World/Soft"), "Per-character gravity was not authored");
+        ++checked;
+    }
+    require(checked > 0, "Character mode test found no owned bodies");
+    std::cout << "Independent character modes, ownership and invalid paths passed.\n";
+}
+
+void testInitialQueryPreservesPose(const std::filesystem::path &root)
+{
+    namespace sk=viewer::skeleton;
+    std::vector<sk::Matrix> baseline;
+    for(bool query:{false,true}) {
+        Scene scene;scene.load(root/"tests/data/query_initialization.usda");
+        viewer::PhysicsSimulation physics(scene.stage,scene.ordinal);
+        if(query) {
+            const auto hit=physics.pickPoint({6,.4f,0},{-1,0,0});
+            require(hit && std::abs(hit->x-.5f)<1e-5f && std::abs(hit->y-.4f)<1e-5f,
+                    "Initial query moved the constrained body away from its displayed pose");
+            const auto repeated=physics.pickPoint({6,.4f,0},{-1,0,0});
+            require(repeated && (*repeated-*hit).magnitude()<1e-6f,"Repeated query advanced the body");
+        }
+        for(int frame=0;frame<10;++frame) {
+            physics.step(scene.ordinal);
+            const auto pose=sk::world(st::read(scene.stage,scene.ordinal,{"omni:fabric:worldMatrix"}).at("/World/Box"));
+            if(!query) baseline.push_back(pose);
+            else require((pose.b-baseline[frame].b).magnitude()<1e-5f,
+                         "Initial raycast changed the subsequent constrained trajectory");
+        }
+    }
+    std::cout << "Initial query preserves constrained pose and trajectory.\n";
+}
+
+void testSubstepKinematicContact(const std::filesystem::path &root)
+{
+    namespace sk=viewer::skeleton;
+    Scene scene;scene.load(root/"tests/data/kinematic_contact.usda");
+    fbik::Module module;module.init(scene.stage,scene.ordinal);
+    // A distant Follow character enables finer solving while Soft stays kinematic.
+    module.setCharacterMode("/World/Medium",fbik::Mode::Follow,scene.ordinal);
+    const auto poses=viewer::sampleAnimation(scene.stage,scene.ordinal,0,module.characters());
+    auto targets=module.updateTargets(poses);
+    targets.erase(std::remove_if(targets.begin(),targets.end(),[&](const auto &target) {
+        return module.characterForBody(target.path)!="/World/Soft";
+    }),targets.end());
+    viewer::PhysicsSimulation physics(scene.stage,scene.ordinal);
+    for(auto &target:targets) { target.local[12]+=.2;target.world[12]+=.2; }
+    physics.setKinematicTargets(targets,scene.ordinal);
+    physics.step(scene.ordinal);
+    const auto position=[&] {
+        return sk::world(st::read(scene.stage,scene.ordinal,{"omni:fabric:worldMatrix"}).at("/World/Ball")).b.x;
+    };
+    const float before=position();
+    physics.step(scene.ordinal);
+    const float velocity=(position()-before)/viewer::PhysicsSimulation::timeStep;
+    std::cout << "Substepped kinematic impact velocity: " << velocity << " m/s\n";
+    // A 0.2 m move over 1/60 s pushes the ball at 12 m/s, not 48 m/s
+    // from consuming the entire target during only the first internal step.
+    require(velocity>10 && velocity<14,"Substeps changed kinematic contact velocity");
+}
+
+void testHangingRelease(const std::filesystem::path &root)
+{
+    Scene scene;
+    scene.load(root / "resources/scenes/hanging_boxes.usda");
+    const char *paths[] = {"/World/SwingBoxHeavy", "/World/SwingBoxLight"};
+    const float depths[] = {1.4f,3.9f};
+    const auto initial=st::read(scene.stage,scene.ordinal,{"omni:fabric:worldMatrix"});
+    for(size_t k=0;k<2;++k) {
+        const auto pose=viewer::skeleton::world(initial.at(paths[k]));
+        require((pose.transform({0,.365f,0})-MeshTools::Vec3(0,2.06f,depths[k])).magnitude()<1e-5,
+                "Horizontal release moved the suspension anchor");
+        require(std::abs(pose.b.y-2.06f)<1e-5 && std::abs(pose.A.column1.y)<1e-5,
+                "Suspended box does not start horizontal");
+    }
+    viewer::PhysicsSimulation physics(scene.stage,scene.ordinal);
+    float drop[2]={}, across[2]={};
+    for(int frame=0;frame<120;++frame) {
+        physics.step(scene.ordinal);
+        const auto state=st::read(scene.stage,scene.ordinal,{"omni:fabric:worldMatrix"});
+        for(size_t k=0;k<2;++k) {
+            const auto pose=viewer::skeleton::world(state.at(paths[k]));
+            require((pose.transform({0,.365f,0})-MeshTools::Vec3(0,2.06f,depths[k])).magnitude()<.01f,
+                    "Released box detached from its fixed anchor");
+            drop[k]=std::max(drop[k],2.06f-pose.b.y);
+            across[k]=std::max(across[k],pose.b.z-depths[k]);
+        }
+    }
+    for(size_t k=0;k<2;++k)
+        require(drop[k]>.25f && across[k]>.1f,"Horizontal box did not fall and swing through vertical under gravity");
+    std::cout << "Horizontal hanging release: fixed anchors, gravity drop and swing passed.\n";
+}
+
+void testHangingBoxes(const std::filesystem::path &root)
+{
+    namespace sk = viewer::skeleton;
+    Scene scene;
+    scene.load(root / "resources/scenes/hanging_boxes.usda");
+    const char *bodyPaths[] = {"/World/SwingBoxHeavy", "/World/SwingBoxLight"};
+    const float heights[] = {.73f, .73f};
+    const float depths[] = {1.4f, 3.9f};
+    const auto snapshot = [&] {
+        return st::read(scene.stage, scene.ordinal, {"omni:xform", "omni:fabric:worldMatrix"});
+    };
+    const auto initial = snapshot();
+    {
+        Physics physics;
+        ovphysx_create_args args = OVPHYSX_CREATE_ARGS_DEFAULT;
+        check(ovphysx_create_instance(&args, &physics.handle));
+        check(ovphysx_attach_ovstage(physics.handle, scene.stage, scene.ordinal));
+        check(ovphysx_step_sync(physics.handle, 1.f / 60));
+        physx::PxRigidDynamic *bodies[2] = {};
+        for (size_t k = 0; k < 2; ++k) {
+            void *pointer = nullptr;
+            const std::string path = bodyPaths[k];
+            check(ovphysx_get_physx_ptr(physics.handle, {path.c_str(), path.size()},
+                                      OVPHYSX_PHYSX_TYPE_ACTOR, &pointer));
+            require(pointer != nullptr, "Suspended box has no native rigid body");
+            bodies[k] = static_cast<physx::PxRigidActor *>(pointer)->is<physx::PxRigidDynamic>();
+            require(bodies[k] != nullptr, "Suspended box is not dynamic");
+            require(std::abs(bodies[k]->getMass() - (k == 0 ? 912.5f : 18.25f)) < .01f,
+                    "Equal-size hanging boxes lost their 50:1 density/mass comparison");
+            const std::string jointPath = k == 0 ? "/World/HeavyAnchor" : "/World/LightAnchor";
+            check(ovphysx_get_physx_ptr(physics.handle, {jointPath.c_str(), jointPath.size()},
+                                      OVPHYSX_PHYSX_TYPE_JOINT, &pointer));
+            // ovphysx realizes a USD spherical joint as a D6 with locked translation.
+            auto *joint = pointer ? static_cast<physx::PxJoint *>(pointer)->is<physx::PxD6Joint>() : nullptr;
+            require(joint != nullptr, "Suspended box is missing its native ball joint");
+            for (int axis = 0; axis < 6; ++axis)
+                require(joint->getMotion(physx::PxD6Axis::Enum(axis)) ==
+                        (axis < 3 ? physx::PxD6Motion::eLOCKED : physx::PxD6Motion::eFREE),
+                        "Hanging joint must lock translation and allow free rotation");
+            // Isolate the equal-impulse comparison from the scene's gravity-driven horizontal release.
+            bodies[k]->setGlobalPose(physx::PxTransform(physx::PxVec3(0,1.33f+heights[k]/2,depths[k])));
+            bodies[k]->setLinearVelocity(physx::PxVec3(0));
+            bodies[k]->setAngularVelocity(physx::PxVec3(0));
+            bodies[k]->addForce(physx::PxVec3(0, 0, 10), physx::PxForceMode::eIMPULSE);
+        }
+        float swing[2] = {}, anchorError = 0;
+        for (int frame = 0; frame < 180; ++frame) {
+            check(ovphysx_step_sync(physics.handle, 1.f / 60));
+            for (size_t k = 0; k < 2; ++k) {
+                const auto pose = bodies[k]->getGlobalPose();
+                const auto top = pose.transform(physx::PxVec3(0, heights[k] / 2, 0));
+                const auto bottom = pose.transform(physx::PxVec3(0, -heights[k] / 2, 0));
+                anchorError = std::max(anchorError,
+                    (top - physx::PxVec3(0, 1.33f + heights[k], depths[k])).magnitude());
+                swing[k] = std::max(swing[k], (bottom - physx::PxVec3(0, 1.33f, depths[k])).magnitude());
+            }
+        }
+        std::cout << "Equal-impulse hanging swing: " << swing[0] << ", " << swing[1]
+                  << "; anchor error: " << anchorError << " m\n";
+        require(anchorError < .01f, "Native hanging joint did not hold its top anchor");
+        // A center impulse J transfers angular momentum J*r about the anchor.
+        // With I = m*(h*h+d*d)/12 + m*r*r, energy conservation predicts
+        // the bottom-point chord at peak swing: 2*r*J*r/sqrt(I*m*g*r).
+        // Check both absolute responses, not a mass-independent minimum travel.
+        for (size_t k = 0; k < 2; ++k) {
+            const float mass=k==0 ? 912.5f : 18.25f;
+            const float radius=heights[k]/2;
+            const float inertia=mass*((heights[k]*heights[k]+.2f*.2f)/12+radius*radius);
+            const float expected=2*radius*10*radius/std::sqrt(inertia*mass*9.81f*radius);
+            std::cout << "Predicted hanging swing: " << expected << " m\n";
+            // Allow time-discretization and damping losses over the first quarter-period.
+            require(std::abs(swing[k]-expected)<expected*.1f,
+                    "Hanging-box swing disagrees with its impulse, inertia and mass");
+        }
+        require(swing[1] > swing[0] * 45 && swing[1] < swing[0] * 55,
+                "Equal-impulse swing did not preserve the 50:1 mass response");
+    }
+
+    fbik::Module module;
+    const auto stats=module.init(scene.stage,scene.ordinal);
+    require(stats.characters==1 && stats.fixed==13,"Hanging demo must contain SOMA's fixed internal chain");
+    const auto attachments=st::read(scene.stage,scene.ordinal,{"usd-prim-type","fbik:joint",
+        "physics:body0","physics:body1","physics:localRot0","physics:localRot1"});
+    viewer::AnimationPlayer animation;
+    animation.init(scene.stage, scene.ordinal, module.characters());
+    auto reference = animation.sample(scene.ordinal, 0);
+    setAllModes(module, fbik::Mode::Follow, scene.ordinal);
+    {
+        viewer::PhysicsSimulation physics(scene.stage, scene.ordinal);
+        physics.setFollowTargets(module.updateTargets(reference), true);
+        float swing[2] = {}, anchorError = 0, fixedError=0, headSwing=0, headTwist=0;
+        for (int frame = 1; frame <= 960; ++frame) {
+            reference = animation.sample(scene.ordinal, frame / 60.);
+            physics.setFollowTargets(module.updateTargets(reference));
+            physics.step(scene.ordinal);
+            const auto state = snapshot();
+            for(const auto &[path,prim]:attachments) {
+                if(sk::get(prim,"physics:body0").paths.empty() || sk::get(prim,"physics:body1").paths.empty()) continue;
+                const bool fixed=sk::get(prim,"usd-prim-type").token=="PhysicsFixedJoint";
+                const auto &child=attachments.at(prim.at("physics:body1").paths[0]);
+                const bool head=fbik::joints::boneName(sk::get(child,"fbik:joint").token)=="head";
+                if(!fixed && !head) continue;
+                const auto rotation=[&](const char *body,const char *local) {
+                    const auto &v=prim.at(local).numbers; // ovstage order is x,y,z,w.
+                    auto axes=sk::world(state.at(prim.at(body).paths[0])).A;
+                    axes.column0.normalize();axes.column1.normalize();axes.column2.normalize();
+                    return MeshTools::Quat(axes)*MeshTools::Quat(float(v[0]),float(v[1]),float(v[2]),float(v[3]));
+                };
+                auto relative=rotation("physics:body0","physics:localRot0").getConjugate()*
+                              rotation("physics:body1","physics:localRot1");
+                relative.normalize();
+                require(std::isfinite(relative.x) && std::isfinite(relative.y) &&
+                        std::isfinite(relative.z) && std::isfinite(relative.w),
+                        "Hanging contact produced a nonfinite joint rotation");
+                if(relative.w<0) relative=relative*-1;
+                if(fixed) fixedError=std::max(fixedError,2*std::acos(std::clamp(relative.w,-1.f,1.f))*180/Pi);
+                if(head) {
+                    headSwing=std::max(headSwing,std::acos(std::clamp(MeshTools::Mat33(relative).column0.x,-1.f,1.f))*180/Pi);
+                    headTwist=std::max(headTwist,std::abs(2*std::atan2(relative.x,relative.w))*180/Pi);
+                }
+            }
+            for (size_t k = 0; k < 2; ++k) {
+                const auto pose = sk::world(state.at(bodyPaths[k]));
+                const auto top = pose.transform({0, heights[k] / 2, 0});
+                const auto bottom = pose.transform({0, -heights[k] / 2, 0});
+                const float error = (top - MeshTools::Vec3(0, 1.33f + heights[k], depths[k])).magnitude();
+                require(std::isfinite(error), "Hanging box produced a nonfinite pose");
+                anchorError = std::max(anchorError, error);
+                swing[k] = std::max(swing[k], (bottom - MeshTools::Vec3(0, 1.33f, depths[k])).magnitude());
+            }
+            for (const char *path : {"/World/Floor", "/World/Obstacle1"})
+                require(state.at(path).at("omni:fabric:worldMatrix").numbers ==
+                        initial.at(path).at("omni:fabric:worldMatrix").numbers, "Static hanging-demo geometry moved");
+        }
+        std::cout << "SOMA hanging swing: " << swing[0] << ", " << swing[1]
+                  << "; anchor error: " << anchorError << " m\n";
+        std::cout << "Hanging contact: fixed angular error=" << fixedError << ", head swing=" << headSwing
+                  << ", head twist=" << headTwist << " degrees\n";
+        // Full-speed floor/obstacle impacts allow 3 degrees of transient weld error;
+        // the settled ragdoll check separately requires less than 1 degree.
+        require(fixedError<3,"Fixed internal joints bent under sustained animation/contact load");
+        require(headSwing<=32 && headTwist<=22,"Head exceeded its swing/twist limits during hanging-box contact");
+        require(anchorError < .01f, "SOMA detached a suspended box from its anchor");
+        require(swing[0] > .01f && swing[1] > .01f, "Walking SOMA did not move both suspended boxes");
+        physics.stop(scene.ordinal);
+        const auto restored = snapshot();
+        for (const char *path : bodyPaths)
+            require(restored.at(path).at("omni:xform").numbers == initial.at(path).at("omni:xform").numbers,
+                    "Reset did not restore the suspended box pose");
+    }
+    reference = animation.sample(scene.ordinal, 0);
+    {
+        viewer::PhysicsSimulation physics(scene.stage, scene.ordinal);
+        physics.setFollowTargets(module.updateTargets(reference), true);
+        // Pick the restored horizontal box at its authored center.
+        const auto center=sk::world(initial.at(bodyPaths[1])).b;
+        require(physics.beginDrag({6, center.y, center.z}, {-1, 0, 0}, scene.ordinal),
+                "Hanging box could not be picked after reset");
+        physics.moveDrag({6, center.y, center.z+.6f}, {-1, 0, 0}, scene.ordinal);
+        for (int frame = 0; frame < 120; ++frame) physics.step(scene.ordinal);
+        const auto pose = sk::world(snapshot().at(bodyPaths[1]));
+        require((pose.transform({0, heights[1] / 2, 0}) - MeshTools::Vec3(0, 2.06f, 3.9f)).magnitude() < .01f,
+                "Dragging released the hanging anchor after reset");
+        require((pose.transform({0, -heights[1] / 2, 0}) - MeshTools::Vec3(0, 1.33f, 3.9f)).magnitude() > .02f,
+                "Dragging did not swing the suspended box");
+        physics.endDrag(scene.ordinal);
+        for (int frame = 0; frame < 120; ++frame) physics.step(scene.ordinal);
+        const auto released = sk::world(snapshot().at(bodyPaths[1]));
+        require((released.transform({0, heights[1] / 2, 0}) - MeshTools::Vec3(0, 2.06f, 3.9f)).magnitude() < .01f,
+                "Mouse release removed the permanent hanging joint");
+        physics.stop(scene.ordinal);
+    }
+}
+
+
 void testFollowWalk(const std::filesystem::path &root)
 {
     namespace sk=viewer::skeleton;
@@ -988,7 +1589,7 @@ void testFollowWalk(const std::filesystem::path &root)
     fbik::Module module;module.init(scene.stage,scene.ordinal);
     viewer::AnimationPlayer animation;animation.init(scene.stage,scene.ordinal,module.characters());
     auto reference=animation.sample(scene.ordinal,0);
-    module.setMode(fbik::Mode::Follow,scene.ordinal);
+    setAllModes(module, fbik::Mode::Follow, scene.ordinal);
     viewer::PhysicsSimulation physics(scene.stage,scene.ordinal);
     physics.setFollowTargets(module.updateTargets(reference),true);
     float worstAttachment=0,meanTracking=0;
@@ -1046,15 +1647,24 @@ int main(int argc,char **argv)
         testSelfCollision(root);
         testJointDamping(root);
         testAngularLimits(root);
+        testJointLimitBake(root);
         testSomaJointSetup(root);
         testDirectRagdollStart(root);
         testQuasiStatic(root);
         testCollapsedBones(root);
         testRagdoll(root);
+        testCharacterResponse(root);
         testFollow(root);
         testFollowHierarchy(root);
         testWalkAnimation(root);
         testFollowWalk(root);
+        testModeVelocityPolicy(root);
+        testProjectileContacts(root);
+        testCharacterModes(root);
+        testInitialQueryPreservesPose(root);
+        testSubstepKinematicContact(root);
+        testHangingRelease(root);
+        testHangingBoxes(root);
         {
             Scene scene;scene.load(root/"tests/data/characters.usda");
             fbik::Module module;
@@ -1111,7 +1721,7 @@ int main(int argc,char **argv)
             Scene scene;scene.load(root/"resources/scenes/basic_walk.usda");
             fbik::Module module;auto stats=module.init(scene.stage,scene.ordinal);
             require(stats.characters==1 && stats.skeletons==1 && stats.capsules==23 && stats.leaves==2 &&
-                    stats.collapsedBones==52 && stats.joints==22 && stats.hinges==4,
+                    stats.collapsedBones==52 && stats.joints==22 && stats.hinges==4 && stats.fixed==13,
                     "SOMA collider/joint count mismatch");
             const auto &names=module.characters().front().joints;
             require(std::count(names.begin(),names.end(),"Hips/LeftLeg")==1 &&
@@ -1202,8 +1812,7 @@ int main(int argc,char **argv)
                 viewer::PhysicsSimulation physics(scene.stage,scene.ordinal);
                 physics.setKinematicTargets(module.updateTargets(reference),scene.ordinal);
                 physics.step(scene.ordinal);
-                module.setMode(fbik::Mode::Ragdoll,scene.ordinal);
-                physics.applyControlChanges(scene.ordinal);
+                setAllModes(module, fbik::Mode::Ragdoll, scene.ordinal, &physics);
                 for(int frame=0;frame<180;++frame) physics.step(scene.ordinal);
                 const auto fallen=module.readPoses(reference,scene.ordinal);
                 skinning.update(fallen,scene.ordinal);
@@ -1219,7 +1828,7 @@ int main(int argc,char **argv)
                     "physics:lowerLimit","physics:upperLimit","limit:rotX:physics:low","limit:rotX:physics:high","fbik:swingLimit"});
                 namespace sk=viewer::skeleton;
                 double maxError=0;
-                size_t checkedHinges=0,checkedBalls=0;
+                size_t checkedHinges=0,checkedBalls=0,checkedFixed=0;
                 for(const auto &[path,prim]:state) if(!sk::get(prim,"physics:body0").paths.empty() &&
                                                        !sk::get(prim,"physics:body1").paths.empty()) {
                     const auto point=[&](const char *body,const char *position) {
@@ -1237,7 +1846,12 @@ int main(int argc,char **argv)
                                   rotation("physics:body1","physics:localRot1");
                     relative.normalize();if(relative.w<0) relative=relative*-1;
                     const float twist=2*std::atan2(relative.x,relative.w)*180/Pi;
-                    if(sk::get(prim,"usd-prim-type").token=="PhysicsRevoluteJoint") {
+                    if(sk::get(prim,"usd-prim-type").token=="PhysicsFixedJoint") {
+                        ++checkedFixed;
+                        require(2*std::acos(std::clamp(relative.w,-1.f,1.f))*180/Pi<1,
+                                "SOMA fixed joint acquired relative rotation");
+                    }
+                    else if(sk::get(prim,"usd-prim-type").token=="PhysicsRevoluteJoint") {
                         ++checkedHinges;
                         require(twist>=prim.at("physics:lowerLimit").numbers[0]-2 &&
                                 twist<=prim.at("physics:upperLimit").numbers[0]+2,"SOMA hinge exceeded its limits");
@@ -1253,7 +1867,7 @@ int main(int argc,char **argv)
                         require(swing<=prim.at("fbik:swingLimit").numbers[0]+2,"SOMA ball joint exceeded swing cone");
                     }
                 }
-                require(checkedHinges==4 && checkedBalls==18,"SOMA angular-limit checks missed joints");
+                require(checkedHinges==4 && checkedBalls==5 && checkedFixed==13,"SOMA angular-limit checks missed joints");
                 std::cout << "SOMA ragdoll maximum attachment error: " << maxError << " m\n";
                 require(maxError<.05,"SOMA ragdoll joints separated");
                 physics.stop(scene.ordinal);

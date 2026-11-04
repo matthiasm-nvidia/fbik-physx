@@ -6,20 +6,15 @@ Build a full-body pose correction system for animated characters using ovphysx f
 
 Scene objects and character bones will participate in the same PhysX simulation. PhysX will handle their collision detection and physical interaction. The first implementation will use PhysX joints for the character's constraints and animation tracking. A custom IK solver will be considered only if this approach cannot provide sufficient stability or the desired behavior.
 
-Status: the standalone viewer and initial ovphysx integration are implemented. The falling-box USD verifies gravity and contact; Start/Stop runs and resets the simulation. Kinematic character bodies, USD animation playback, and viewer-side skinning are implemented. SOMA pushes the cube using the authored Quaternius walk retargeted from the original FBIK example. Kinematic/follow/ragdoll/quasi static mode switching, dynamic character bodies, limited knee/elbow hinges and ball joints, bone collision filtering, and physics-to-skin pose reconstruction are implemented. Native animation drives are implemented in Follow; custom IK remains future work.
+Status: the standalone viewer, automatic capsule bodies and joints, USD animation playback, skinning, and native PhysX Follow drives are implemented. Characters have independent modes, stiffness and damping response, and baked angular-limit settings. The viewer includes walking, three-character, hanging-box and joint-limit comparison scenes, cursor-targeted shooting, and impact-triggered ragdolls. See [README.md](README.md) for current behavior and API details. A custom IK solver remains future work.
 
-## First step: minimal standalone viewer
+## Standalone viewer foundation
 
-Create a self-contained viewer by stripping down the existing FBIK repository.
-Keep OpenGL/GLFW presentation, ImGui with the same styling wrapper and fonts,
-ovrtx rendering, ovstage USD loading, and the existing `build.bat` discovery and
-Debug/Release build logic. Provide a native USD file picker and persistent recent
-USD files that can be selected to load.
-
-This step includes only the viewer and its necessary dependencies. Do not import
-or implement animation, skinning, IK, physics simulation, recording, or demo
-features. Preserve the assets already present in this project. The ovphysx
-milestones below follow this foundation.
+The initial viewer was derived from the existing FBIK repository, retaining
+OpenGL/GLFW presentation, ImGui styling and fonts, ovrtx rendering, ovstage USD
+loading, and standalone Debug/Release build scripts. Native USD file selection
+and persistent recent files are implemented. Animation, skinning, physics,
+recording, and interaction extend that foundation through the milestones below.
 
 ## Agreed direction
 
@@ -100,58 +95,66 @@ The decision should follow reproducible failures of the native approach and meas
 
 ## Implementation milestones
 
-### 1. Verify ovphysx integration
+### 1. Verify ovphysx integration — implemented
 
-Implemented with ovphysx 0.6.4, ovstage 0.2.1, and ovrtx 0.5.0. The shared ovstage is populated with physics and rendering data after registering the bundled PhysX schemas. Simulation uses fixed 1/60 second steps, publishes body transforms, converts them to local transforms, and recomputes the hierarchy for child geometry. Simulation output ordinals are never drained back into physics.
+The standalone project uses pinned ovphysx 0.6.4, ovstage 0.2.1, and ovrtx 0.5.0
+SDKs. Physics and rendering share the stage after PhysX schema registration.
+Dedicated control ordinals keep simulation output separate from new input.
+Physics starts on scene load; P pauses it, and Reset restores the initial state.
+Shift-drag uses a temporary driven joint. Initial query setup preserves body
+poses and velocities. Space launches a cursor-targeted projectile; Reset and
+scene replacement remove projectiles and drag joints.
 
-`resources/scenes/falling_box.usda` contains a static ground slab and a dynamic 1 kg box with 10 cm sides. The viewer's Start simulation button changes to Stop simulation. Stop restores the starting transforms and destroys the physics instance so restarting clears velocities and contacts. Tests cover gravity, settling, child geometry, exact reset, repeatability, and visible RTX motion/reset. Mouse picking uses an in-memory D6 joint with translation spring/damper drives and free rotation. The hit point remains body-local; the world anchor follows the cursor at the initial ray distance. Joint controls use isolated input ordinals, and release, focus loss, Stop, or scene replacement clears the drag. Tests verify picking, lift, collision resistance, release, repeat grabs, and rendered motion. Point-instanced body writeback is outside this milestone.
+`tests/data/gravity.usda` retains the original falling-box regression fixture.
+The hanging-box demo compares suspended bodies with different masses and tests
+contacts, joint anchors, dragging, and physically predicted impulse response.
 
-### 2. Build the physical character
+### 2. Build the physical character — implemented
 
-The first pass is implemented behind `fbik::Module`: discover `SkelRoot` characters, fit capsules to skin vertices whose weight for that bone is strictly above 0.3, and fall back to hierarchy-based capsules when no vertices are available. Hand and head descendants are collapsed into their ancestor body while retaining the full visual skeleton. Other leaves have no collider unless they are a skinned terminal hand or head. A viewer checkbox displays the generated geometry. SOMA yields 23 capsules, 52 collapsed descendants, and two omitted leaves. Shapes are fitted in the initial evaluated pose and live in a replaceable in-memory USD layer. They now have kinematic rigid-body APIs and follow evaluated bone poses through fixed offsets.
+`fbik::Module` discovers characters, fits capsules to weighted skin vertices,
+collapses hand/head descendants, and derives joint frames from the rest pose.
+SOMA has 23 bodies and 22 connections: 13 fixed, five ball joints, and four
+hinges. Connected bodies and overlapping rest-pose capsules are excluded from
+self-collision; other pairs and separate characters can collide. Character
+bodies use 255 position and four velocity solver iterations.
 
-Ragdoll mode makes the bodies dynamic and enables limited joints anchored at the skeleton bone bases. Four SOMA knee/elbow connections are hinges; the other 18 use D6 ball joints with twist bounds and native circular swing cones. Rest-pose frames account for measured hinge bends, use head-to-feet separation to resolve Y/Z up despite rotated T-pose arm span, and use foot directions to resolve forward. Knee flexion is backward about character-right. Internal spherical joints have 5-degree swing and +/-5-degree twist; only head and non-arm-to-arm/non-leg-to-leg boundaries retain wider limits. Character bodies use 32 position and four velocity solver iterations for these tight limits. The frame rules and per-joint limit presets are documented in README.md. Root bodies remain unanchored. Angular acceleration drives damp each permitted rotational axis with zero stiffness and zero target velocity; the initialization damping rate defaults to 5 per second and can be set to zero. This reduces relative angular motion without pulling joints toward the rest pose. Self-collision filters exclude directly connected bodies and pairs with overlapping rest-pose capsules within each character; all other bone pairs, separate characters, and the environment can collide. Capsule overlap uses center-segment distance and the sum of radii, so bounding-box overlap alone does not exclude a pair. The viewer lists excluded pairs and their reasons under Info. Physics poses reconstruct the visible skeleton, retaining local poses for omitted bones. Kinematic preserves exact animation targets. Follow uses dynamic bones and native D6 animation drives. Quasi static keeps dynamic joints and contacts active while disabling character gravity and clearing linear/angular velocities before and after every step; scene props retain normal physics. Mode changes preserve the current release pose; returning to Kinematic snaps to the held animation pose. Follow preserves the current pose and recovers toward the animation target.
+Per-character modes are Kinematic, Follow, Ragdoll, and QuasiStatic. Transitions
+can reset or preserve velocity; projectile impacts ragdoll only the struck
+character while retaining momentum. Physics-to-skeleton reconstruction preserves
+local reference poses for bones without bodies. Each SkelRoot can author
+`fbik:jointLimitsEnabled`, read once at initialization; disabling it frees angular
+ranges while keeping anchors, hinge axes, fixed joints, and passive damping.
 
-### 2a. Kinematic walking collision test — implemented
+### 2a. Animate and skin characters — implemented
 
-The viewer owns the playback clock and samples USD animation at each physics tick.
-It computes skeletal forward kinematics and updates mesh points, smooth vertex normals,
-and bounds for rendering. `fbik::Module::characters()` provides skeleton/character
-paths and joint ordering; `updateTargets(poses)` accepts a world character transform
-and character-space bone matrices and returns local/world body targets. FBIK never
-samples animation or steps the solver. The physics module submits a dedicated
-ovstage control ordinal before stepping; CPU ovphysx turns these edits into native
-kinematic targets. Bone dimensions and offsets are fixed after initialization. Cached ordered queries batch all body targets in one local/world write. Animation sampling caches static skeleton metadata; physics output, ragdoll pose reconstruction, and CPU skinning are deferred until a frame or a control operation needs them. Intermediate physics ticks do not publish to the stage, and output is never drained back as input. Query lifetimes are bounded by their owning stage.
+The viewer owns animation sampling, skeletal forward kinematics, skinning, and
+the shared physics clock. `updateTargets(poses)` maps animation to body targets;
+`readPoses(referencePoses, ordinal)` reconstructs the simulated skeleton.
+Kinematic mode follows animation exactly. Follow mode provides two-way contact
+response. Paused animation holds its target while physics can continue.
 
-The `basic_walk.usda` sample references `soma_walk.usda`, the CC0 Quaternius Walk_Loop retargeted onto SOMA, and separately
-authors character translation toward the box. Animation stays paused on load and
-reset until Play animation is clicked; that button also starts physics if needed.
-Pause animation holds the character pose while physics continues. Stop simulation restores the initial scene,
-skin, and animation time. The clip holds its final pose rather than looping root motion. The Two characters demo references the same scene and adds a second SOMA beside the first, sharing the animation clock and global simulation controls in one physics scene.
-Tests cover body target tracking, skin deformation/reset, cube displacement, repeatable
-restarts, and visible RTX motion. This is one-way kinematic contact: the cube responds,
-while the character continues following its animation. Follow mode now provides dynamic collision response.
+The walking demo uses the bundled Quaternius motion retargeted onto SOMA and
+includes a box pile. The three-character scene compares stiffness values
+25, 400, and 1600. The hanging-box scene uses a separate 16-second walk.
+The joint-limit comparison scene shows otherwise identical limited and
+unrestricted ragdolls. All scenes share the same standalone viewer and SDKs.
 
 ### 3. Track animation with native joints — implemented
 
-Kinematic is the former rigid Follow mode. The new Follow mode makes every bone dynamic,
-enables skeletal attachments/limits, disables character gravity, and adds world-space
-D6 animation drives with free translation/rotation. Linear acceleration springs and
-quaternion SLERP springs track sampled body poses with finite mass/inertia; contacts
-can displace bones and the simulated skeleton drives skinning. Defaults are stiffness
-400/s² and damping 40/s, exposed in the viewer. All bones, including root and feet,
-can yield; hard foot pinning and balance control are outside this implementation.
+Follow uses world-space D6 acceleration drives with linear springs and quaternion
+SLERP orientation tracking. Contacts and skeletal limits remain active, character
+gravity is disabled, and every bone can yield. `PoseResponse` supplies independent
+stiffness and damping ratio per character; defaults are 400/s² and 1, with damping
+computed as `2 * dampingRatio * sqrt(stiffness)`. USD-authored settings and viewer
+overrides persist across Reset. Zero stiffness disables restoring and damping
+drives without changing mode or skeletal constraints.
 
-Animation velocity feed-forward reduces tracking lag. Held animation keeps physics
-and recovery active; simulation pause freezes them. Seek/loop discontinuities reset
-target velocity without overwriting actual body poses. Mode changes clear velocities,
-disable drives outside Follow, and preserve the current release pose; Kinematic snaps
-to animation. Reset restores the scene and time while preserving mode and gains.
-
-Tests cover held and moving position/orientation targets, wall obstruction and recovery,
-two-way dynamic contact, stiffness/damping response, grabbing, mode changes, transformed
-multiple characters, omitted bones, repeatable restart and full-character walking.
-RTX smoke coverage exercises Follow skinning, animation pause, seeking and reset.
+Each 60 Hz tick uses four internal steps when Follow drives are active. Kinematic
+target interpolation preserves contact velocity in mixed-mode scenes, and contact
+starts from all substeps remain available for impact handling. Other modes retain
+a single step when no Follow drives are active. Tests cover tracking, sustained
+contact, constraint accuracy, stiffness response, momentum preservation, picking,
+reset, and RTX playback. There is no hard foot pinning or balance controller.
 
 ### 4. Evaluate coupled interaction
 
@@ -171,13 +174,12 @@ Set numerical acceptance thresholds after establishing scene scale and a baselin
 
 ## Open decisions
 
-- Which ovphysx body, joint, and drive interfaces will be used?
-- Which parts of the existing viewer and animation adapter should be reused?
-- What joint types and drive formulation best express the animation targets?
-- Should joint limits remain authored, or expand from original animation as in the reference project?
+- Which measured failures would justify adding a custom IK solver?
 - How should root placement and foot targets constrain the physical character?
-- How should independent body transforms be written back while preserving skeletal attachment and bone-length requirements?
-- What timestep, substep policy, and target interpolation should be used?
-- What measured failures would justify introducing custom IK?
+- Should a future limit policy expand angular ranges from source animation?
+- If custom IK becomes necessary, how should it cooperate with native contacts,
+  body velocities, and the existing simulation clock?
 
-The immediate priority is to validate the PhysX-joint approach. Whole-character locomotion planning, automatic foot placement, and get-up behavior are outside the initial scope.
+The priority remains validating the PhysX-joint approach. Whole-character
+locomotion planning, automatic foot placement, and get-up behavior are outside
+the initial scope.

@@ -1,0 +1,30 @@
+#usda 1.0
+(
+    defaultPrim = "World"
+    subLayers = [@pose_response.usda@]
+    startTimeCode = 0
+    endTimeCode = 120
+    timeCodesPerSecond = 60
+    metersPerUnit = 1
+    upAxis = "Y"
+)
+over "World" {
+    over "Empty" (active = false) {}
+    def SkelRoot "ZZEmpty" (prepend references = @pose_response.usda@</World/Empty>) {}
+    def Cube "ProjectileTarget" (prepend apiSchemas = ["PhysicsCollisionAPI"]) {
+        double size = 0.5
+        double3 xformOp:translate = (0,5,3)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+    }
+    over "Soft" {
+        double3 xformOp:translate = (0,0,0)
+        double3 xformOp:translate.timeSamples = {0: (0,0,0), 120: (2,0,0)}
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+    }
+    over "Medium" {
+        double3 xformOp:translate.timeSamples = {0: (0,0,3), 120: (2,0,3)}
+    }
+    over "Stiff" {
+        double3 xformOp:translate.timeSamples = {0: (0,0,6), 120: (2,0,6)}
+    }
+}

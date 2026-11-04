@@ -14,6 +14,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <map>
 #include <stdexcept>
 #include <string>
 #include <windows.h>
@@ -84,6 +85,12 @@ void sameLineIfFits(const char *label, bool checkbox = false)
         ImGui::GetWindowPos().x + ImGui::GetWindowContentRegionMax().x)
         ImGui::SameLine();
 }
+viewer::Camera::Ray cursorRay(GLFWwindow *w, double x, double y)
+{
+    int width, height;
+    glfwGetWindowSize(w, &width, &height); // Cursor and dimensions use the same logical pixels.
+    return state(w).camera.screenRay(float(x), float(y), float(width), float(height));
+}
 void keyCallback(GLFWwindow *w, int key, int scancode, int action, int mods)
 {
     if (key < 0 || key >= static_cast<int>(std::size(ImGui::GetIO().KeysDown)))
@@ -98,6 +105,14 @@ void keyCallback(GLFWwindow *w, int key, int scancode, int action, int mods)
         else if (key == GLFW_KEY_HOME)
             frameScene(state(w));
         else if (key == GLFW_KEY_SPACE && action == GLFW_PRESS)
+        {
+            auto &v=state(w);
+            double x, y;
+            glfwGetCursorPos(w, &x, &y);
+            try { if(v.rtx && v.rtx->shoot(v.camera, cursorRay(w,x,y))) v.playing=true; }
+            catch(const std::exception &e) { v.inputError=e.what(); }
+        }
+        else if (key == GLFW_KEY_P && action == GLFW_PRESS)
         {
             auto &v = state(w);
             try
@@ -114,12 +129,6 @@ void keyCallback(GLFWwindow *w, int key, int scancode, int action, int mods)
         else
             state(w).camera.handle_key_down(key);
     }
-}
-viewer::Camera::Ray cursorRay(GLFWwindow *w, double x, double y)
-{
-    int width, height;
-    glfwGetWindowSize(w, &width, &height); // Cursor and dimensions use the same logical pixels.
-    return state(w).camera.screenRay(float(x), float(y), float(width), float(height));
 }
 void focusCallback(GLFWwindow *w, int focused)
 {
@@ -259,9 +268,10 @@ int wmain(int argc, wchar_t **argv)
     const auto executableDirectory = std::filesystem::path(executablePath).parent_path();
     const std::string demoPaths[] = {
         (executableDirectory / "resources/scenes/basic_walk.usda").u8string(),
-        (executableDirectory / "resources/scenes/two_characters.usda").u8string(),
-        (executableDirectory / "resources/scenes/falling_box.usda").u8string()};
-    const char *demoNames[] = {"Basic walk", "Two characters", "Falling box"};
+        (executableDirectory / "resources/scenes/three_characters.usda").u8string(),
+        (executableDirectory / "resources/scenes/hanging_boxes.usda").u8string(),
+        (executableDirectory / "resources/scenes/joint_limits.usda").u8string()};
+    const char *demoNames[] = {"Basic walk", "Three characters", "Hanging boxes", "Joint limits"};
     static_assert(std::size(demoPaths) == std::size(demoNames));
     if (scenePath.empty()) scenePath = demoPaths[0];
     viewer::RecentFiles recent(executableDirectory / "../../.cache/recent-usd.txt");
@@ -316,6 +326,7 @@ int wmain(int argc, wchar_t **argv)
         viewer::Vec3 followCenter{0, 0, 0};
         MovieRecorder recorder;
         std::string recordingStatus;
+        std::map<std::string, fbik::PoseResponse> initialResponses;
         bool recordingSavedPopupPending = false;
         double recordingSavedPopupUntil = 0;
         int frames = 0;
@@ -460,98 +471,152 @@ int wmain(int argc, wchar_t **argv)
             {
                 if (ImGui::Button("Reload")) v.pendingLoad = rtx.path();
                 ImGui::Separator();
-                const bool hasCharacter = rtx.characterJointCount() > 0;
+                const bool hasCharacter = !rtx.characterPaths().empty();
+                try
+                {
+                    const bool canAnimate = hasCharacter && rtx.hasAnimatedCharacters();
+                    if (canAnimate)
+                    {
+                        if (ImGui::Button(v.animationPlaying ? "Pause animation" : "Play animation"))
+                        {
+                            v.animationPlaying = !v.animationPlaying;
+                            if (v.animationPlaying)
+                            {
+                                preparePlayback(v);
+                                v.playing = true;
+                                previousTime = glfwGetTime();
+                                accumulator = 0;
+                            }
+                            else rtx.stopAnimation();
+                        }
+                        if (ImGui::IsItemHovered())
+                            ImGui::SetTooltip("Start walking, or hold the current pose while simulation continues.");
+                    }
+                    if (ImGui::TreeNode("Animation settings"))
+                    {
+                        bool loopChanged = false, seek = false;
+                        float time = float(rtx.animationTime());
+                        ImGui::PushItemWidth(-ImGui::CalcTextSize("Speed").x - ImGui::GetStyle().ItemInnerSpacing.x);
+                        if (canAnimate)
+                        {
+                            loopChanged = ImGui::Checkbox("Loop", &v.loop);
+                            seek = ImGui::SliderFloat("Time", &time, float(rtx.animationStart()),
+                                                      float(rtx.animationEnd()), "%.2f s");
+                        }
+                        ImGui::SliderFloat("Speed", &v.playbackSpeed, 0.1f, 2.0f, "%.2fx");
+                        ImGui::PopItemWidth();
+                        ImGui::TreePop();
+                        if (loopChanged) rtx.setAnimationLoop(v.loop);
+                        if (seek)
+                        {
+                            v.animationPlaying = false;
+                            rtx.stopAnimation();
+                            rtx.seekAnimation(time);
+                        }
+                    }
+                    if (hasCharacter)
+                    {
+                        int mode = static_cast<int>(rtx.characterMode(rtx.characterPaths().front()));
+                        for (const auto &path : rtx.characterPaths())
+                            if (static_cast<int>(rtx.characterMode(path)) != mode) { mode = -1; break; }
+                        ImGui::AlignTextToFramePadding();
+                        ImGui::TextUnformatted(mode < 0 ? "Mode (mixed)" : "Mode");
+                        ImGui::SameLine();
+                        ImGui::PushItemWidth(-1);
+                        const bool modeChanged = ImGui::Combo("##Mode", &mode, "Kinematic\0Follow\0Ragdoll\0Quasi static\0");
+                        ImGui::PopItemWidth();
+                        if (modeChanged)
+                        {
+                            for (const auto &path : rtx.characterPaths())
+                                rtx.setCharacterMode(path, static_cast<fbik::Mode>(mode));
+                            v.animationPlaying = rtx.animating();
+                        }
+                    }
+
+                }
+                catch (const std::exception &e)
+                {
+                    error = e.what();
+                    v.playing = false;
+                }
+                ImGui::Separator();
                 if (ImGui::CollapsingHeader("Scene", ImGuiTreeNodeFlags_DefaultOpen))
                 {
                     try
                     {
-                        if (ImGui::Button(v.playing ? "Pause simulation" : "Start simulation"))
-                        {
-                            if (!v.playing && !renderFailed) preparePlayback(v);
-                            else rtx.endDrag();
-                            v.playing = !v.playing && !renderFailed;
-                            previousTime = glfwGetTime();
-                            accumulator = 0;
-                        }
-                        sameLineIfFits("Reset");
-                        if (ImGui::Button("Reset"))
-                        {
-                            rtx.stopSimulation();
-                            v.animationPlaying = false;
-                            if (v.playing && !renderFailed) preparePlayback(v);
-                            accumulator = 0;
-                            previousTime = glfwGetTime();
-                        }
-                        sameLineIfFits("Step");
-                        if (ImGui::Button("Step") && !renderFailed)
-                        {
-                            v.playing = false;
-                            rtx.endDrag();
-                            preparePlayback(v);
-                            rtx.stepSimulation();
-                            v.animationPlaying = rtx.animating();
-                            accumulator = 0;
-                        }
                         if (hasCharacter)
                         {
-                            int mode=static_cast<int>(rtx.characterMode());
-                            ImGui::AlignTextToFramePadding();
-                            ImGui::TextUnformatted("Mode");
-                            ImGui::SameLine();
-                            ImGui::PushItemWidth(210 * 0.7f * scale);
-                            if (ImGui::Combo("##Mode", &mode, "Kinematic\0Follow\0Ragdoll\0Quasi static\0")) {
-                                rtx.setCharacterMode(static_cast<fbik::Mode>(mode));
-                                v.animationPlaying=rtx.animating();
+                            const bool basicWalk = selectedDemo == 0;
+                            const bool threeCharacters = selectedDemo == 1;
+                            const bool hangingBoxes = selectedDemo == 2;
+                            if (selectedDemo == 3) {
+                                ImGui::TextUnformatted("Left: limits enabled");
+                                ImGui::TextUnformatted("Right: limits disabled");
+                                ImGui::TextWrapped("Select Ragdoll to compare.");
                             }
-                            ImGui::PopItemWidth();
-                        }
-                        if (hasCharacter && rtx.characterMode()==fbik::Mode::Follow)
-                        {
-                            auto settings=rtx.followSettings();
-                            ImGui::PushItemWidth(210 * 0.7f * scale);
-                            bool changed=ImGui::SliderFloat("Stiffness", &settings.stiffness, 25, 1600, "%.0f");
-                            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Animation pull strength. Lower values yield more to contacts.");
-                            changed=ImGui::SliderFloat("Damping", &settings.damping, 0, 100, "%.0f") || changed;
-                            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Reduces oscillation around the animation target.");
-                            ImGui::PopItemWidth();
-                            if (changed) rtx.setFollowSettings(settings);
-                        }
-                        if (hasCharacter && fbik::usesAnimation(rtx.characterMode()))
-                        {
-                            if (ImGui::Button(v.animationPlaying ? "Pause animation" : "Play animation"))
-                            {
-                                v.animationPlaying = !v.animationPlaying;
-                                if (v.animationPlaying)
+                            const bool simpleResponse = basicWalk || threeCharacters || hangingBoxes;
+                            int characterIndex = 0;
+                            const auto defaults=rtx.followSettings();
+                            for(const auto &path:rtx.characterPaths()) {
+                                ImGui::PushID(path.c_str());
+                                const auto label=path.substr(0,path.find_last_of('/'))=="/World"
+                                    ? std::filesystem::path(path).filename().u8string()
+                                    : std::filesystem::path(path).parent_path().filename().u8string();
+                                if (!simpleResponse)
                                 {
-                                    preparePlayback(v);
-                                    v.playing = true;
-                                    previousTime = glfwGetTime();
-                                    accumulator = 0;
+                                    ImGui::TextUnformatted(label.c_str());
+                                    if(ImGui::IsItemHovered()) ImGui::SetTooltip("%s",path.c_str());
                                 }
-                                else rtx.stopAnimation();
+                                const auto configured=rtx.characterResponse(path);
+                                fbik::PoseResponse response=configured.value_or(fbik::PoseResponse{
+                                    defaults.stiffness,defaults.stiffness>0 ? defaults.damping/(2*std::sqrt(defaults.stiffness)) : 1});
+                                ImGui::PushItemWidth(-1);
+                                ++characterIndex;
+                                const std::string stiffnessFormat = threeCharacters
+                                    ? "Char " + std::to_string(characterIndex) + " stiffness %.0f"
+                                    : simpleResponse ? "Character stiffness %.0f" : "Stiffness %.0f";
+                                bool changed=ImGui::SliderFloat("##Pose stiffness",&response.stiffness,0,1600,stiffnessFormat.c_str(),2);
+                                if(ImGui::IsItemHovered()) ImGui::SetTooltip("Lower stiffness yields more to impacts. Zero removes the animation drive.");
+                                bool clearRequested=false;
+                                if(!simpleResponse && ImGui::TreeNode("Advanced response")) {
+                                    changed=ImGui::SliderFloat("##Damping ratio",&response.dampingRatio,0,2,"Damping ratio %.2f") || changed;
+                                    clearRequested=configured && ImGui::Button("Use scene defaults");
+                                    ImGui::TreePop();
+                                }
+                                ImGui::PopItemWidth();
+                                if(!simpleResponse && !configured) ImGui::TextDisabled("Scene defaults: stiffness %.0f, damping %.0f",defaults.stiffness,defaults.damping);
+                                ImGui::PopID();
+                                // Typed slider values can fail validation; close UI scopes before setters throw.
+                                if(clearRequested) rtx.clearCharacterResponse(path);
+                                else if(changed) rtx.setCharacterResponse(path,response);
                             }
-                            if (ImGui::IsItemHovered())
-                                ImGui::SetTooltip("Start walking, or hold the current pose while simulation continues.");
-                            sameLineIfFits("Loop", true);
-                            if (ImGui::Checkbox("Loop", &v.loop)) rtx.setAnimationLoop(v.loop);
-                            float time = float(rtx.animationTime());
-                            ImGui::PushItemWidth(210 * 0.7f * scale);
-                            const bool seek = ImGui::SliderFloat("Time", &time, float(rtx.animationStart()),
-                                                               float(rtx.animationEnd()), "%.2f s");
-                            ImGui::PopItemWidth();
-                            if (seek)
-                            {
-                                v.animationPlaying = false;
-                                rtx.stopAnimation();
-                                rtx.seekAnimation(time);
+                            if (simpleResponse && ImGui::Button("Set scene defaults"))
+                                for (const auto &path : rtx.characterPaths())
+                                    rtx.setCharacterResponse(path, initialResponses.at(path));
+                            if(!simpleResponse && ImGui::TreeNode("Scene defaults")) {
+                                auto settings=defaults;
+                                ImGui::PushItemWidth(-1);
+                                bool changed=ImGui::SliderFloat("##Stiffness",&settings.stiffness,0,1600,"Stiffness %.0f",2);
+                                changed=ImGui::SliderFloat("##Damping",&settings.damping,0,100,"Damping %.0f") || changed;
+                                ImGui::PopItemWidth();
+                                ImGui::TreePop();
+                                if(changed) rtx.setFollowSettings(settings);
                             }
                         }
-                        ImGui::PushItemWidth(210 * 0.7f * scale);
-                        ImGui::SliderFloat("Speed", &v.playbackSpeed, 0.1f, 2.0f, "%.2fx");
-                        ImGui::PopItemWidth();
+                    }
+                    catch (const std::exception &e)
+                    {
+                        error = e.what();
+                        v.playing = false;
+                    }
+                }
+                ImGui::Separator();
+                if (ImGui::CollapsingHeader("View"))
+                {
+                    try
+                    {
                         if (hasCharacter)
                         {
-                            ImGui::Separator();
                             bool show = rtx.boneCollidersVisible();
                             if (ImGui::Checkbox("Show bone colliders", &show)) rtx.showBoneColliders(show);
                         }
@@ -597,13 +662,9 @@ int wmain(int argc, wchar_t **argv)
                         ImGui::Text("Connected: %zu joints", rtx.boneJointCount());
                         ImGui::Text("Excluded: %zu pairs", rtx.collisionExclusions().size());
                         if (ImGui::Button("Inspect exclusions")) v.showCollisionExclusions = true;
-                        ImGui::TextWrapped(rtx.characterMode()==fbik::Mode::Kinematic
-                            ? "Kinematic bone bodies follow the animation."
-                            : rtx.characterMode()==fbik::Mode::Follow
-                            ? "Dynamic bones follow animation with springs and yield to contacts. Gravity is off."
-                            : rtx.characterMode()==fbik::Mode::QuasiStatic
-                            ? "Gravity is off and momentum is cleared each step. Contacts and joint limits remain active."
-                            : "Dynamic bone bodies drive the character. Animation is held.");
+                        const char *modeNames[] = {"Kinematic", "Follow", "Ragdoll", "Quasi static"};
+                        for (const auto &path : rtx.characterPaths())
+                            ImGui::TextWrapped("%s: %s", path.c_str(), modeNames[static_cast<int>(rtx.characterMode(path))]);
                     }
                 }
             }
@@ -611,7 +672,7 @@ int wmain(int argc, wchar_t **argv)
             if (ImGui::CollapsingHeader("Camera controls"))
                 ImGui::TextWrapped("Shift + left drag: grab object and resume\nLeft drag: orbit\nRight drag: "
                                        "look\nMiddle drag: pan\nWheel: move\n"
-                                       "W/A/S/D, Q/E: move\nSpace: play/pause\nHome: frame | Escape: close");
+                                       "W/A/S/D, Q/E: move\nSpace: shoot sphere | P: play/pause\nHome: frame | Escape: close");
             ImGui::TextUnformatted("Drop a USD file to load it.");
             if (!v.pendingLoad.empty())
                 ImGui::TextWrapped("Loading USD... First RTX initialization may take several minutes.");
@@ -710,7 +771,13 @@ int wmain(int argc, wchar_t **argv)
                     stopRecording();
                     rtx.initialize(executableDirectory.u8string());
                     rtx.load(requested, width, height);
-                    if (rtx.characterJointCount()) rtx.setCharacterMode(fbik::Mode::Follow);
+                    initialResponses.clear();
+                    const auto initialDefaults = rtx.followSettings();
+                    for (const auto &path : rtx.characterPaths())
+                        initialResponses.emplace(path, rtx.characterResponse(path).value_or(fbik::PoseResponse{
+                            initialDefaults.stiffness, initialDefaults.stiffness > 0
+                                ? initialDefaults.damping / (2 * std::sqrt(initialDefaults.stiffness)) : 1}));
+                    for (const auto &path : rtx.characterPaths()) rtx.setCharacterMode(path, fbik::Mode::Follow);
                     renderFailed = false;
                     v.playing = false;
                     v.animationPlaying = false;
@@ -730,6 +797,8 @@ int wmain(int argc, wchar_t **argv)
                     }
                     else
                         frameScene(v);
+                    preparePlayback(v);
+                    v.playing = true;
                     error.clear();
                     if (!frameLimit)
                     {

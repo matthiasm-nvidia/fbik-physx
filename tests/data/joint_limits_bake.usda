@@ -1,0 +1,18 @@
+#usda 1.0
+(defaultPrim = "World"; metersPerUnit = 1; upAxis = "Y")
+
+def Xform "World" (prepend references = @joint_damping.usda@</World>)
+{
+    # The original pairs exercise the default (limits enabled).
+    def SkelRoot "FreeBall" (prepend references = </World/Ball>)
+    {
+        custom bool fbik:jointLimitsEnabled = false
+        double3 xformOp:translate = (20, 0, 0)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+    }
+    def SkelRoot "FreeHinge" (prepend references = </World/Hinge>)
+    {
+        custom bool fbik:jointLimitsEnabled = false
+        double3 xformOp:translate = (30, 0, 0)
+    }
+}

@@ -8,6 +8,7 @@
 #include <cmath>
 #include <iomanip>
 #include <locale>
+#include <limits>
 #include <map>
 #include <set>
 #include <sstream>
@@ -171,12 +172,21 @@ void closePath(std::ostream &out, const std::string &path)
 }
 const std::vector<std::string> attributes = {
     "usd-prim-type", "omni:fabric:worldMatrix", "usd-metadata:metersPerUnit", "joints", "bindTransforms", "restTransforms",
-    "translations", "rotations", "scales", "skel:skeleton", "skel:animationSource", "skel:joints", "points",
+    "translations", "rotations", "scales", "skel:skeleton", "skel:animationSource", "skel:joints", "points", "fbik:jointLimitsEnabled",
     "primvars:skel:geomBindTransform", "primvars:skel:skinningMethod", "skel:blendShapeTargets",
     "primvars:skel:jointIndices", "primvars:skel:jointWeights", "primvars:skel:jointIndices:indices", "primvars:skel:jointWeights:indices",
     "primvars:skel:jointIndices:usd-metadata:elementSize", "primvars:skel:jointWeights:usd-metadata:elementSize",
     "primvars:skel:jointIndices:usd-metadata:interpolation", "primvars:skel:jointWeights:usd-metadata:interpolation"};
 } // namespace
+
+FollowSettings PoseResponse::driveSettings() const
+{
+    require(std::isfinite(stiffness) && stiffness>=0 && std::isfinite(dampingRatio) && dampingRatio>=0,
+            "Pose response must be finite and nonnegative.");
+    const double damping=2.0*double(dampingRatio)*std::sqrt(double(stiffness));
+    require(damping<=std::numeric_limits<float>::max(),"Pose-response damping exceeds the supported range.");
+    return {stiffness,float(damping)};
+}
 
 struct Module::Impl
 {
@@ -192,7 +202,8 @@ struct Module::Impl
     std::vector<std::string> joints, followJoints;
     std::map<std::string,std::vector<int>> parents;
     std::map<std::string,CollisionTopology> collisionTopologies;
-    Mode mode=Mode::Kinematic;
+    std::map<std::string, Mode> modes;
+    std::map<std::string, std::string> bodyOwners, jointOwners;
     std::map<std::string,const Pose*> poseLookup(const std::vector<Pose> &poses) const
     {
         std::map<std::string,const Pose*> lookup;
@@ -232,7 +243,7 @@ InitResult Module::init(ovstage_instance_t *scene, ovstage_ordinal_t &ordinal, f
     impl->followJoints.clear();
     impl->parents.clear();
     impl->collisionTopologies.clear();
-    impl->mode=Mode::Kinematic;
+    impl->modes.clear(); impl->bodyOwners.clear(); impl->jointOwners.clear();
     const auto data=st::read(scene,ordinal,attributes);
     InitResult result;
     std::map<std::string,std::vector<Skeleton>> characters;
@@ -259,8 +270,15 @@ InitResult Module::init(ovstage_instance_t *scene, ovstage_ordinal_t &ordinal, f
     std::vector<std::string> bodyNames;
     for (auto &[root,skeletons] : characters)
     {
+        bool jointLimitsEnabled=true;
+        if (const auto it=data.at(root).find("fbik:jointLimitsEnabled");it!=data.at(root).end()) {
+            const auto &values=it->second.numbers;
+            require(values.size()==1 && (values[0]==0 || values[0]==1),"Expected boolean fbik:jointLimitsEnabled on "+root);
+            jointLimitsEnabled=values[0]!=0;
+        }
         const size_t firstBody=impl->bodies.size();
         ++result.characters;
+        impl->modes.emplace(root, Mode::Kinematic);
         for (auto &sk : skeletons)
         {
             ++result.skeletons;
@@ -353,6 +371,7 @@ InitResult Module::init(ovstage_instance_t *scene, ovstage_ordinal_t &ordinal, f
                 bodyIndices[j]=impl->bodies.size();
                 bodyPoses.emplace(j,Matrix(axes,center));
                 impl->bodies.push_back({bodyPath,sk.path,j,inBone});
+                impl->bodyOwners.emplace(bodyPath, root);
                 restCapsules.push_back(capsule);bodyNames.push_back(sk.names[j]);
                 usd << "def Capsule \"Joint_" << j << "\" (prepend apiSchemas = [\"PhysicsCollisionAPI\", \"PhysicsRigidBodyAPI\", \"PhysxRigidBodyAPI\""
                     << (filtered.empty() ? "" : ", \"PhysicsFilteredPairsAPI\"")
@@ -360,8 +379,9 @@ InitResult Module::init(ovstage_instance_t *scene, ovstage_ordinal_t &ordinal, f
                     << "custom token fbik:joint = " << quote(sk.names[j]) << "\ncustom rel fbik:skeleton = <" << sk.path << ">\n"
                     << "bool physics:rigidBodyEnabled = true\nbool physics:kinematicEnabled = true\n"
                     << "bool physxRigidBody:disableGravity = false\ncustom bool fbik:quasiStatic = false\n"
-                    // Tight internal limits need extra iterations along the connected body chain.
-                    << "int physxRigidBody:solverPositionIterationCount = 32\nint physxRigidBody:solverVelocityIterationCount = 4\n"
+                    // Fixed helper chains under competing animation/contact loads need extra
+                    // iterations; the hanging-box regression checks the resulting joint errors.
+                    << "int physxRigidBody:solverPositionIterationCount = 255\nint physxRigidBody:solverVelocityIterationCount = 4\n"
                     << "bool physics:collisionEnabled = true\ncolor3f[] primvars:displayColor = [(0.95,0.65,0.1)]\n";
                 // USD pair filters are symmetric; author each pair on its later body only.
                 if (!filtered.empty()) {
@@ -383,9 +403,11 @@ InitResult Module::init(ovstage_instance_t *scene, ovstage_ordinal_t &ordinal, f
                 const auto worldBody=rootWorld*Matrix(axes,center);
                 const Quat worldRotation(Mat33(worldBody.A.column0.normalized(),worldBody.A.column1.normalized(),worldBody.A.column2.normalized()));
                 impl->followJoints.push_back(skeletonRoot+"/"+driveName);
+                impl->jointOwners.emplace(impl->followJoints.back(), root);
                 usd << "def PhysicsJoint " << quote(driveName)
                     << " (prepend apiSchemas = [\"PhysicsDriveAPI:transX\",\"PhysicsDriveAPI:transY\",\"PhysicsDriveAPI:transZ\"])\n{\n"
                     << "custom rel fbik:followBody = <" << bodyPath << ">\n"
+                    << "custom rel fbik:followCharacter = <" << root << ">\n"
                     << "rel physics:body1 = <" << bodyPath << ">\n"
                     << "point3f physics:localPos0 = ";
                 vector(usd,worldBody.b);
@@ -400,23 +422,29 @@ InitResult Module::init(ovstage_instance_t *scene, ovstage_ordinal_t &ordinal, f
                 const auto anchor=sk.toCharacter.transform(sk.jointPose[j].b);
                 const auto jointName="Attachment_"+std::to_string(j);
                 impl->joints.push_back(skeletonRoot+"/"+jointName);
+                impl->jointOwners.emplace(impl->joints.back(), root);
                 ++result.joints;
                 const auto setup=joints::setup(sk,rest,characterFrame,j);
                 const auto &limits=setup.limits;
+                const bool hinge=limits.kind==joints::Kind::Hinge, fixed=limits.kind==joints::Kind::Fixed;
                 const auto &parentBody=impl->bodies[bodyIndices.at(size_t(p))];
                 const auto &childBody=impl->bodies[index];
                 const Quat local0(inverse(rest[p]*parentBody.inBone).A*setup.parentFrame);
                 const Quat local1(inverse(rest[j]*childBody.inBone).A*setup.childFrame);
-                const std::vector<const char*> driveAxes=limits.hinge ? std::vector<const char*>{"angular"}
-                    : std::vector<const char*>{"rotX","rotY","rotZ"};
-                usd << "def " << (limits.hinge ? "PhysicsRevoluteJoint " : "PhysicsJoint ") << quote(jointName)
-                    << " (prepend apiSchemas = [";
-                for (size_t axis=0;axis<driveAxes.size();++axis)
-                    usd << (axis ? "," : "") << "\"PhysicsDriveAPI:" << driveAxes[axis] << '"';
-                if (!limits.hinge)
-                    usd << ",\"PhysicsLimitAPI:transX\",\"PhysicsLimitAPI:transY\",\"PhysicsLimitAPI:transZ\","
-                           "\"PhysicsLimitAPI:rotX\",\"PhysicsLimitAPI:rotY\",\"PhysicsLimitAPI:rotZ\"";
-                usd << "])\n{\nrel physics:body0 = <" << parentBody.path << ">\n"
+                const std::vector<const char*> driveAxes=fixed ? std::vector<const char*>{}
+                    : hinge ? std::vector<const char*>{"angular"} : std::vector<const char*>{"rotX","rotY","rotZ"};
+                usd << "def " << (fixed ? "PhysicsFixedJoint " : hinge ? "PhysicsRevoluteJoint " : "PhysicsJoint ")
+                    << quote(jointName);
+                if (!fixed) {
+                    usd << " (prepend apiSchemas = [";
+                    for (size_t axis=0;axis<driveAxes.size();++axis)
+                        usd << (axis ? "," : "") << "\"PhysicsDriveAPI:" << driveAxes[axis] << '"';
+                    if (!hinge)
+                        usd << ",\"PhysicsLimitAPI:transX\",\"PhysicsLimitAPI:transY\",\"PhysicsLimitAPI:transZ\","
+                               "\"PhysicsLimitAPI:rotX\",\"PhysicsLimitAPI:rotY\",\"PhysicsLimitAPI:rotZ\"";
+                    usd << "])";
+                }
+                usd << "\n{\nrel physics:body0 = <" << parentBody.path << ">\n"
                     << "rel physics:body1 = <" << impl->bodies[index].path << ">\n"
                     << "point3f physics:localPos0 = ";
                 vector(usd,inverse(bodyPoses.at(size_t(p))).transform(anchor));
@@ -434,22 +462,36 @@ InitResult Module::init(ovstage_instance_t *scene, ovstage_ordinal_t &ordinal, f
                         << "float drive:" << axis << ":physics:stiffness = 0\n"
                         << "float drive:" << axis << ":physics:damping = " << jointDamping*(Pi/180) << '\n'
                         << "float drive:" << axis << ":physics:targetVelocity = 0\n";
-                if (limits.hinge) {
+                if (fixed) ++result.fixed;
+                else if (hinge) {
                     ++result.hinges;
-                    usd << "uniform token physics:axis = \"X\"\nfloat physics:lowerLimit = " << limits.lower
-                        << "\nfloat physics:upperLimit = " << limits.upper << '\n';
+                    usd << "uniform token physics:axis = \"X\"\n";
+                    if (jointLimitsEnabled)
+                        usd << "float physics:lowerLimit = " << limits.lower
+                            << "\nfloat physics:upperLimit = " << limits.upper << '\n';
+                    else
+                        usd << "float physics:lowerLimit = -inf\nfloat physics:upperLimit = inf\n";
                 }
                 else {
                     for (const char *axis:{"transX","transY","transZ"})
                         usd << "float limit:" << axis << ":physics:low = 1\nfloat limit:" << axis << ":physics:high = -1\n";
-                    usd << "float limit:rotX:physics:low = " << limits.lower
-                        << "\nfloat limit:rotX:physics:high = " << limits.upper << '\n';
-                    for (const char *axis:{"rotY","rotZ"})
-                        usd << "float limit:" << axis << ":physics:low = " << -limits.swing
-                            << "\nfloat limit:" << axis << ":physics:high = " << limits.swing << '\n';
-                    // USD's D6 swing limits form a pyramid. The physics wrapper adds
-                    // the native circular cone before normal simulation steps.
-                    usd << "custom float fbik:swingLimit = " << limits.swing << '\n';
+                    if (jointLimitsEnabled) {
+                        usd << "float limit:rotX:physics:low = " << limits.lower
+                            << "\nfloat limit:rotX:physics:high = " << limits.upper << '\n';
+                        for (const char *axis:{"rotY","rotZ"})
+                            usd << "float limit:" << axis << ":physics:low = " << -limits.swing
+                                << "\nfloat limit:" << axis << ":physics:high = " << limits.swing << '\n';
+                        // USD's D6 swing limits form a pyramid. The physics wrapper adds
+                        // the native circular cone before normal simulation steps.
+                        usd << "custom float fbik:swingLimit = " << limits.swing << '\n';
+                    }
+                    else {
+                        // Explicit free bounds and a cone value block also override
+                        // limits inherited from another character through USD references.
+                        for (const char *axis:{"rotX","rotY","rotZ"})
+                            usd << "float limit:" << axis << ":physics:low = -inf\nfloat limit:" << axis << ":physics:high = inf\n";
+                        usd << "custom float fbik:swingLimit = None\n";
+                    }
                 }
                 usd << "}\n";
             }
@@ -484,12 +526,32 @@ std::vector<BodyTarget> Module::updateTargets(const std::vector<Pose> &poses) co
     }
     return targets;
 }
-Mode Module::mode() const { return impl->mode; }
-void Module::setMode(Mode mode, ovstage_ordinal_t &ordinal)
+Mode Module::characterMode(const std::string &character) const
 {
-    require(impl->stage!=nullptr,"setMode requires init.");
+    const auto it = impl->modes.find(character);
+    require(it != impl->modes.end(), "Unknown character mode path.");
+    return it->second;
+}
+std::string Module::characterForBody(const std::string &body) const
+{
+    const auto it = impl->bodyOwners.find(body);
+    return it == impl->bodyOwners.end() ? std::string{} : it->second;
+}
+void Module::setCharacterMode(const std::string &character, Mode mode, ovstage_ordinal_t &ordinal,
+                              VelocityPolicy velocity)
+{
+    require(impl->stage!=nullptr,"setCharacterMode requires init.");
     require(usesAnimation(mode) || mode==Mode::Ragdoll || mode==Mode::QuasiStatic,"Invalid character mode.");
-    if (mode==impl->mode) return;
+    require(velocity == VelocityPolicy::Reset || velocity == VelocityPolicy::Preserve, "Invalid velocity policy.");
+    if (mode==characterMode(character)) return;
+    std::vector<Impl::Body> bodies;
+    std::vector<std::string> joints, followJoints;
+    for (const auto &body : impl->bodies)
+        if (impl->bodyOwners.at(body.path) == character) bodies.push_back(body);
+    for (const auto &joint : impl->joints)
+        if (impl->jointOwners.at(joint) == character) joints.push_back(joint);
+    for (const auto &joint : impl->followJoints)
+        if (impl->jointOwners.at(joint) == character) followJoints.push_back(joint);
     auto *s=impl->stage;
     std::vector<ovstage_query_handle_t> queries;
     // Resolve queries before opening the control ordinal.
@@ -503,9 +565,9 @@ void Module::setMode(Mode mode, ovstage_ordinal_t &ordinal)
     bool writing=false;
     try
     {
-        for (const auto &body:impl->bodies) query(body.path);
-        for (const auto &joint:impl->joints) query(joint);
-        for (const auto &joint:impl->followJoints) query(joint);
+        for (const auto &body:bodies) query(body.path);
+        for (const auto &joint:joints) query(joint);
+        for (const auto &joint:followJoints) query(joint);
         ++ordinal;writing=true;
         const auto write=[&](size_t i,const char *name,void *value,DLDataType dtype) {
             int64_t shape=1;DLTensor tensor{};tensor.data=value;tensor.device={kDLCPU,0};
@@ -517,18 +579,20 @@ void Module::setMode(Mode mode, ovstage_ordinal_t &ordinal)
         uint8_t kinematic=mode==Mode::Kinematic,enabled=mode!=Mode::Kinematic,quasiStatic=mode==Mode::QuasiStatic,asleep=0;
         uint8_t follow=mode==Mode::Follow,disableGravity=quasiStatic || follow;
         float zero[3]={0,0,0};
-        for (size_t i=0;i<impl->bodies.size();++i) {
+        for (size_t i=0;i<bodies.size();++i) {
             write(i,"physics:kinematicEnabled",&kinematic,{kDLBool,8,1});
             write(i,"physxRigidBody:disableGravity",&disableGravity,{kDLBool,8,1});
             write(i,"fbik:quasiStatic",&quasiStatic,{kDLBool,8,1});
-            write(i,"physics:velocity",zero,{kDLFloat,32,3});
-            write(i,"physics:angularVelocity",zero,{kDLFloat,32,3});
+            if (velocity == VelocityPolicy::Reset) {
+                write(i,"physics:velocity",zero,{kDLFloat,32,3});
+                write(i,"physics:angularVelocity",zero,{kDLFloat,32,3});
+            }
             write(i,"physics:startsAsleep",&asleep,{kDLBool,8,1});
         }
-        for (size_t i=0;i<impl->joints.size();++i)
-            write(impl->bodies.size()+i,"physics:jointEnabled",&enabled,{kDLBool,8,1});
-        for (size_t i=0;i<impl->followJoints.size();++i)
-            write(impl->bodies.size()+impl->joints.size()+i,"physics:jointEnabled",&follow,{kDLBool,8,1});
+        for (size_t i=0;i<joints.size();++i)
+            write(bodies.size()+i,"physics:jointEnabled",&enabled,{kDLBool,8,1});
+        for (size_t i=0;i<followJoints.size();++i)
+            write(bodies.size()+joints.size()+i,"physics:jointEnabled",&follow,{kDLBool,8,1});
         st::seal(s,ordinal);writing=false;
     }
     catch (...) {
@@ -537,7 +601,7 @@ void Module::setMode(Mode mode, ovstage_ordinal_t &ordinal)
         throw;
     }
     for (auto q:queries) st::wait(s,ovstage_release_query(s,q));
-    impl->mode=mode;
+    impl->modes.at(character)=mode;
 }
 std::vector<Pose> Module::readPoses(const std::vector<Pose> &referencePoses,ovstage_ordinal_t ordinal) const
 {

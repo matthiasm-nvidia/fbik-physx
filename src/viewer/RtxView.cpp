@@ -1,4 +1,5 @@
 #include "RtxView.h"
+#include <set>
 #include "PhysicsSimulation.h"
 #include "Fbik.h"
 #include "AnimationPlayer.h"
@@ -118,6 +119,8 @@ struct Scene
     std::vector<fbik::Pose> skinPoses;
     fbik::InitResult characterStats;
     fbik::FollowSettings followSettings;
+    std::vector<std::string> characterPaths;
+    std::map<std::string,std::optional<fbik::PoseResponse>> characterResponses;
     std::vector<fbik::Pose> referencePoses;
     bool showBones = false, animationPlaying = false, animationLoop = false;
     double animationTime = 0, animationStart = 0, animationEnd = 0;
@@ -168,26 +171,49 @@ struct Scene
         attribute.string = lit(name);
         stageWait(stage, ovstage_write_attribute(stage, query, attribute, ordinal, payload, OVSTAGE_PRIM_MODE_UPSERT));
     }
+    bool anyMode(fbik::Mode mode) const
+    {
+        return std::any_of(characterPhysics.characters().begin(), characterPhysics.characters().end(),
+            [&](const auto &c) { return characterPhysics.characterMode(c.characterPath) == mode; });
+    }
+    bool animated() const { return anyMode(fbik::Mode::Kinematic) || anyMode(fbik::Mode::Follow); }
+    bool dynamic() const { return anyMode(fbik::Mode::Follow) || anyMode(fbik::Mode::Ragdoll) || anyMode(fbik::Mode::QuasiStatic); }
+    std::vector<fbik::BodyTarget> targetsForMode(const std::vector<fbik::BodyTarget> &targets, fbik::Mode mode) const
+    {
+        std::vector<fbik::BodyTarget> result;
+        for (const auto &target : targets)
+            if (characterPhysics.characterMode(characterPhysics.characterForBody(target.path)) == mode)
+                result.push_back(target);
+        return result;
+    }
     void sample(double seconds, bool discontinuity = false)
     {
-        const bool follow=characterPhysics.mode()==fbik::Mode::Follow;
-        const auto heldTargets=follow && !physics
+        const bool holdDynamic = dynamic();
+        const auto heldTargets=holdDynamic && !physics
             ? characterPhysics.updateTargets(characterPhysics.readPoses(referencePoses,ordinal))
             : std::vector<fbik::BodyTarget>{};
-        const auto poses = animation.sample(ordinal, seconds);
+        auto poses = animation.sample(ordinal, seconds);
+        const auto sampledTargets = holdDynamic && !physics
+            ? characterPhysics.updateTargets(poses) : std::vector<fbik::BodyTarget>{};
+        for (size_t i = 0; i < poses.size(); ++i) {
+            const auto &c = characterPhysics.characters()[i];
+            if (!fbik::usesAnimation(characterPhysics.characterMode(c.characterPath)) && i < referencePoses.size())
+                poses[i] = referencePoses[i];
+        }
         referencePoses=poses;
         auto targets = characterPhysics.updateTargets(poses);
         if (physics) {
-            if (follow) physics->setFollowTargets(targets,discontinuity);
-            else physics->setKinematicTargets(targets, ordinal);
+            if (holdDynamic) physics->invalidatePublishedPoses();
+            physics->setFollowTargets(targetsForMode(targets, fbik::Mode::Follow),discontinuity);
+            physics->setKinematicTargets(targetsForMode(targets, fbik::Mode::Kinematic), ordinal);
         }
         else if (!targets.empty())
         {
-            if (follow) {
-                // Before physics exists, preserve world poses under newly sampled
-                // character transforms. Starting Follow will use these held poses.
+            if (holdDynamic) {
+                // Use the newly sampled parent even when the character reference pose is frozen.
                 for(size_t i=0;i<targets.size();++i) {
-                    const auto parent=skeleton::unpacked(targets[i].world)*skeleton::inverse(skeleton::unpacked(targets[i].local));
+                    const auto parent=skeleton::unpacked(sampledTargets[i].world)*skeleton::inverse(skeleton::unpacked(sampledTargets[i].local));
+                    if (characterPhysics.characterMode(characterPhysics.characterForBody(targets[i].path)) == fbik::Mode::Kinematic) continue;
                     targets[i].local=skeleton::packed(skeleton::inverse(parent)*skeleton::unpacked(heldTargets[i].world));
                 }
             }
@@ -203,7 +229,7 @@ struct Scene
             seal();
             viewer::stage::hierarchy(stage, ordinal);
         }
-        if (follow) physicsPoseDirty=true;
+        if (dynamic()) physicsPoseDirty=true;
         else displayPose(poses);
         animationTime = seconds;
     }
@@ -490,20 +516,22 @@ void RtxView::initialize(const std::string &executableDirectory)
     const auto stageRoot = std::filesystem::canonical(root / "deps/ovstage/bin").u8string();
     ovrtx_config_entry_t entries[] = {ovrtx_config_entry_binary_package_root_path(str(rtxRoot))};
     ovrtx_config_t config{entries, 1};
-    if (!impl->renderer)
-    {
-        rtxCheck(ovrtx_register_schema_paths(&config), "Register renderer schemas");
-        rtxCheck(ovrtx_create_renderer(&config, &impl->renderer), "Initialize RTX renderer");
-    }
+    // Both schema families must be registered before RTX first uses the USD registry.
+    rtxCheck(ovrtx_register_schema_paths(&config), "Register renderer schemas");
     ovstage_config_entry_t stageEntries[] = {ovstage_config_entry_binary_package_root_path(str(stageRoot))};
     ovstage_config_t stageConfig{stageEntries, 1};
     stageCheck(ovstage_initialize(&stageConfig), "Initialize stage runtime");
-    impl->initialized = true;
-    try { impl->physicsRuntime = std::make_unique<PhysicsRuntime>(); }
+    try
+    {
+        impl->physicsRuntime = std::make_unique<PhysicsRuntime>();
+        rtxCheck(ovrtx_create_renderer(&config, &impl->renderer), "Initialize RTX renderer");
+        impl->initialized = true;
+    }
     catch (...)
     {
+        if (impl->renderer) { ovrtx_destroy_renderer(impl->renderer); impl->renderer = nullptr; }
+        impl->physicsRuntime.reset();
         ovstage_shutdown();
-        impl->initialized = false;
         throw;
     }
 }
@@ -520,7 +548,7 @@ void RtxView::load(const std::string &path, int width, int height)
     desc.name = "fbik-physx-viewer";
     stageCheck(ovstage_create_instance(&desc, &candidate->stage), "Create stage");
     candidate->stageOwner.reset(candidate->stage);
-    const ovx_string_t metadata[] = {lit("upAxis"), lit("metersPerUnit"), lit("startTimeCode"),
+    const ovx_string_t metadata[] = {lit("upAxis"), lit("metersPerUnit"), lit("kilogramsPerUnit"), lit("startTimeCode"),
                                    lit("endTimeCode"), lit("timeCodesPerSecond")};
     ovstage_population_desc_t population{};
     population.domains = OVSTAGE_POPULATION_DOMAIN_ALL;
@@ -530,7 +558,7 @@ void RtxView::load(const std::string &path, int width, int height)
              "points", "skel:skeleton", "skel:animationSource", "skel:joints", "primvars:skel:geomBindTransform",
              "primvars:skel:jointIndices", "primvars:skel:jointWeights", "primvars:skel:jointIndices:indices",
              "primvars:skel:jointWeights:indices", "primvars:skel:skinningMethod", "skel:blendShapeTargets",
-             "fbik:joint", "fbik:skeleton", "fbik:swingLimit", "fbik:quasiStatic", "fbik:followBody"}) properties.push_back(lit(name));
+             "physxContactReport:threshold", "fbik:joint", "fbik:skeleton", "fbik:swingLimit", "fbik:jointLimitsEnabled", "fbik:quasiStatic", "fbik:followBody", "fbik:followCharacter", "fbik:poseStiffness", "fbik:poseDampingRatio"}) properties.push_back(lit(name));
     const ovx_string_t primMetadata[] = {lit("instanceable")};
     const ovx_string_t propertyMetadata[] = {lit("interpolation"), lit("bindMaterialAs"), lit("elementSize")};
     ovstage_population_selector_t selector{};
@@ -566,12 +594,36 @@ void RtxView::load(const std::string &path, int width, int height)
     ++candidate->ordinal;
     candidate->seal();
     candidate->characterStats = candidate->characterPhysics.init(candidate->stage, candidate->ordinal);
+    const auto responses=stage::read(candidate->stage,candidate->ordinal,
+        {"fbik:poseStiffness","fbik:poseDampingRatio","fbik:followBody","fbik:followCharacter"});
+    // Match PhysicsSimulation's owners: bodyless skeletons have no configurable drives.
+    for(const auto &[path,prim]:responses) if(prim.count("fbik:followBody")) {
+        const auto owner=prim.find("fbik:followCharacter");
+        if(owner!=prim.end() && owner->second.paths.size()==1)
+            candidate->characterResponses.emplace(owner->second.paths[0],std::nullopt);
+    }
+    for(auto &[character,response]:candidate->characterResponses) {
+        candidate->characterPaths.push_back(character);
+        const auto prim=responses.find(character);
+        if(prim==responses.end()) continue;
+        fbik::PoseResponse authored;
+        const auto read=[&](const char *name,float &value) {
+            const auto attribute=prim->second.find(name);
+            if(attribute!=prim->second.end()) {
+                if(attribute->second.numbers.size()!=1) throw std::runtime_error("Invalid pose-response attribute: "+character);
+                value=float(attribute->second.numbers[0]);
+            }
+        };
+        read("fbik:poseStiffness",authored.stiffness);read("fbik:poseDampingRatio",authored.dampingRatio);
+        authored.driveSettings();response=authored;
+    }
     candidate->skinning.init(candidate->stage,candidate->ordinal,candidate->characterPhysics.characters());
     candidate->animation.init(candidate->stage,candidate->ordinal,candidate->characterPhysics.characters());
     const auto &stats = candidate->characterStats;
     std::printf("FBIK: %zu characters, %zu skeletons, %zu capsules, %zu collapsed bones, %zu leaves skipped, %zu degenerate segments skipped\n",
                 stats.characters, stats.skeletons, stats.capsules, stats.collapsedBones, stats.leaves, stats.degenerate);
-    std::printf("FBIK joints: %zu hinges, %zu ball joints with angular limits\n",stats.hinges,stats.joints-stats.hinges);
+    std::printf("FBIK joints: %zu fixed, %zu hinges, %zu ball joints with angular limits\n",
+                stats.fixed,stats.hinges,stats.joints-stats.fixed-stats.hinges);
     std::printf("FBIK collision exclusions: %zu connected, %zu rest capsule overlaps\n",
                 stats.connectedExclusions,stats.overlapExclusions);
     frameBounds(*candidate);
@@ -754,7 +806,7 @@ void RtxView::render(const Camera &camera, int width, int height)
 
 void RtxView::startAnimation()
 {
-    if (!simulating() || !boneColliderCount() || animating() || !fbik::usesAnimation(characterMode())) return;
+    if (!simulating() || !boneColliderCount() || animating() || !hasAnimatedCharacters()) return;
     impl->scene->animationPlaying=true;
 }
 void RtxView::stopAnimation()
@@ -770,33 +822,49 @@ void RtxView::seekAnimation(double seconds)
 {
     if (!std::isfinite(seconds)) throw std::runtime_error("Invalid animation time.");
     if (!impl->scene) return;
-    if (!fbik::usesAnimation(characterMode())) return;
+    if (!hasAnimatedCharacters()) return;
     // Finish older ticks before authoring a scrubbed target that has not been simulated yet.
     if (impl->scene->physics) impl->scene->physics->publish(impl->scene->ordinal);
     impl->scene->sample(std::clamp(seconds, animationStart(), animationEnd()),true);
     impl->lastLens = {};
 }
 void RtxView::setAnimationLoop(bool loop) { if (impl->scene) impl->scene->animationLoop = loop; }
-fbik::Mode RtxView::characterMode() const
+fbik::Mode RtxView::characterMode(const std::string &path) const
 {
-    return impl->scene ? impl->scene->characterPhysics.mode() : fbik::Mode::Kinematic;
+    if (!impl->scene) throw std::runtime_error("No scene loaded.");
+    return impl->scene->characterPhysics.characterMode(path);
 }
-void RtxView::setCharacterMode(fbik::Mode mode)
+bool RtxView::hasAnimatedCharacters() const { return impl->scene && impl->scene->animated(); }
+void RtxView::setCharacterMode(const std::string &path, fbik::Mode mode, fbik::VelocityPolicy velocity)
 {
-    if (!impl->scene || mode==characterMode()) return;
-    auto &s=*impl->scene;
-    endDrag();
+    if (!fbik::usesAnimation(mode) && mode != fbik::Mode::Ragdoll && mode != fbik::Mode::QuasiStatic)
+        throw std::runtime_error("Invalid character mode.");
+    if (velocity != fbik::VelocityPolicy::Reset && velocity != fbik::VelocityPolicy::Preserve)
+        throw std::runtime_error("Invalid velocity policy.");
+    if (mode == characterMode(path)) return;
+    auto &s = *impl->scene;
     if (s.physics) s.physics->publish(s.ordinal);
-    s.characterPhysics.setMode(mode,s.ordinal);
-    if (s.physics) s.physics->applyControlChanges(s.ordinal);
-    if (mode!=fbik::Mode::Kinematic) {
-        if (!fbik::usesAnimation(mode)) s.animationPlaying=false;
-        if (mode==fbik::Mode::Follow && s.physics)
-            s.physics->setFollowTargets(s.characterPhysics.updateTargets(s.referencePoses),true);
-        s.displayPose(s.characterPhysics.readPoses(s.referencePoses,s.ordinal));
+    // Capture the current physical pose only for the released character.
+    if (!fbik::usesAnimation(mode)) {
+        const auto poses = s.characterPhysics.readPoses(s.referencePoses, s.ordinal);
+        for (size_t i = 0; i < poses.size(); ++i)
+            if (s.characterPhysics.characters()[i].characterPath == path) s.referencePoses[i] = poses[i];
     }
-    else s.sample(s.animationTime);
-    impl->lastLens={};
+    s.characterPhysics.setCharacterMode(path, mode, s.ordinal, velocity);
+    if (s.physics) s.physics->applyControlChanges(s.ordinal);
+    if (!s.animated()) s.animationPlaying = false;
+    if (fbik::usesAnimation(mode)) {
+        s.sample(s.animationTime);
+        if (mode == fbik::Mode::Follow && s.physics) {
+            auto targets = s.characterPhysics.updateTargets(s.referencePoses);
+            targets.erase(std::remove_if(targets.begin(), targets.end(), [&](const auto &target) {
+                return s.characterPhysics.characterForBody(target.path) != path;
+            }), targets.end());
+            s.physics->setFollowTargets(targets, true);
+        }
+    }
+    else s.displayPose(s.characterPhysics.readPoses(s.referencePoses, s.ordinal));
+    impl->lastLens = {};
 }
 fbik::FollowSettings RtxView::followSettings() const
 {
@@ -810,6 +878,31 @@ void RtxView::setFollowSettings(const fbik::FollowSettings &settings)
     if (!impl->scene) return;
     if (impl->scene->physics) impl->scene->physics->setFollowSettings(settings);
     impl->scene->followSettings=settings;
+}
+const std::vector<std::string> &RtxView::characterPaths() const
+{
+    static const std::vector<std::string> empty;
+    return impl->scene ? impl->scene->characterPaths : empty;
+}
+std::optional<fbik::PoseResponse> RtxView::characterResponse(const std::string &path) const
+{
+    if(!impl->scene || !impl->scene->characterResponses.count(path))
+        throw std::runtime_error("Unknown response character: "+path);
+    return impl->scene->characterResponses.at(path);
+}
+void RtxView::setCharacterResponse(const std::string &path,const fbik::PoseResponse &response)
+{
+    characterResponse(path);response.driveSettings();
+    auto &s=*impl->scene;
+    if(s.physics) s.physics->setCharacterResponse(path,response);
+    s.characterResponses.at(path)=response;
+}
+void RtxView::clearCharacterResponse(const std::string &path)
+{
+    characterResponse(path);
+    auto &s=*impl->scene;
+    if(s.physics) s.physics->clearCharacterResponse(path);
+    s.characterResponses.at(path).reset();
 }
 size_t RtxView::boneJointCount() const { return impl->scene ? impl->scene->characterStats.joints : 0; }
 size_t RtxView::characterJointCount() const
@@ -825,30 +918,36 @@ void RtxView::startSimulation()
     if (loaded() && !simulating()) {
         impl->scene->physics = std::make_unique<PhysicsSimulation>(impl->scene->stage, impl->scene->ordinal);
         impl->scene->physics->setFollowSettings(impl->scene->followSettings);
-        if (characterMode()==fbik::Mode::Follow)
-            impl->scene->physics->setFollowTargets(impl->scene->characterPhysics.updateTargets(impl->scene->referencePoses),true);
+        for(const auto &[path,response]:impl->scene->characterResponses)
+            if(response) impl->scene->physics->setCharacterResponse(path,*response);
+        impl->scene->physics->setFollowTargets(impl->scene->targetsForMode(
+            impl->scene->characterPhysics.updateTargets(impl->scene->referencePoses), fbik::Mode::Follow),true);
     }
 }
 void RtxView::stopSimulation()
 {
     if (!impl->scene) return;
-    const auto mode=characterMode();
+    std::map<std::string, fbik::Mode> modes;
+    for (const auto &c : impl->scene->characterPhysics.characters())
+        modes.emplace(c.characterPath, characterMode(c.characterPath));
     if (simulating())
     {
         impl->scene->physics->stop(impl->scene->ordinal);
         impl->scene->physics.reset();
     }
     impl->scene->animationPlaying = false;
-    impl->scene->characterPhysics.setMode(fbik::Mode::Kinematic,impl->scene->ordinal);
+    for (const auto &[path, mode] : modes)
+        impl->scene->characterPhysics.setCharacterMode(path, fbik::Mode::Kinematic,impl->scene->ordinal);
     impl->scene->sample(impl->scene->animationStart);
-    impl->scene->characterPhysics.setMode(mode,impl->scene->ordinal);
+    for (const auto &[path, mode] : modes)
+        impl->scene->characterPhysics.setCharacterMode(path, mode,impl->scene->ordinal);
     impl->lastLens = {}; // Removing the temporary joint layer can refresh viewer attributes.
 }
 void RtxView::stepSimulation()
 {
     if (!simulating()) return;
     auto &s=*impl->scene;
-    if (s.animationPlaying && fbik::usesAnimation(characterMode())) {
+    if (s.animationPlaying && hasAnimatedCharacters()) {
         double time = s.animationTime + PhysicsSimulation::timeStep;
         bool wrapped=false;
         if (s.animationEnd > s.animationStart && time > s.animationEnd)
@@ -866,7 +965,16 @@ void RtxView::stepSimulation()
         s.sample(time,wrapped);
     }
     s.physics->step(s.ordinal, false);
-    if (characterMode()!=fbik::Mode::Kinematic) s.physicsPoseDirty = true;
+    if (s.dynamic()) s.physicsPoseDirty = true;
+    std::set<std::string> hitCharacters;
+    for (const auto &contact : s.physics->contacts()) {
+        const auto other = s.physics->isProjectile(contact.body0) ? contact.body1
+                         : s.physics->isProjectile(contact.body1) ? contact.body0 : std::string{};
+        const auto character = s.characterPhysics.characterForBody(other);
+        if (!character.empty()) hitCharacters.insert(character);
+    }
+    for (const auto &path : hitCharacters)
+        setCharacterMode(path, fbik::Mode::Ragdoll, fbik::VelocityPolicy::Preserve);
 }
 bool RtxView::simulating() const
 {
@@ -900,12 +1008,42 @@ bool RtxView::beginDrag(const Camera::Ray &ray)
     if (!picked && starting) s.physics.reset();
     // Adding the mouse-joint layer can repopulate authored (unskinned) mesh points.
     if (picked && !s.characterPhysics.characters().empty()) {
-        if (characterMode()!=fbik::Mode::Kinematic)
+        if (s.dynamic())
             s.displayPose(s.characterPhysics.readPoses(s.referencePoses,s.ordinal));
         else
             s.displayPose(s.referencePoses);
     }
     return picked;
+}
+bool RtxView::shoot(const Camera &camera, const Camera::Ray &cursorRay)
+{
+    if(!loaded()) return false;
+    // Reject malformed input before starting physics or warming up scene queries.
+    const auto finite = [](Vec3 v) { return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z); };
+    const float length = cursorRay.direction.magnitude();
+    if (!finite(camera.pos) || !finite(cursorRay.origin) || !finite(cursorRay.direction) ||
+        !std::isfinite(length) || length < 1e-8f)
+        throw std::runtime_error("Invalid shooting ray.");
+    auto &s=*impl->scene;
+    const bool starting=!simulating();
+    startSimulation();
+    impl->lastLens={}; // Population can refresh the viewer's camera/product attributes.
+    try {
+        const auto hit = s.physics->pickPoint(cursorRay.origin, cursorRay.direction);
+        const auto toward = hit ? *hit - camera.pos : cursorRay.direction;
+        s.physics->shoot(camera.pos, toward.magnitudeSquared() > 1e-16f ? toward : cursorRay.direction, s.ordinal);
+    }
+    catch(...) {
+        if(starting) { s.physics->stop(s.ordinal);s.physics.reset(); }
+        throw;
+    }
+    // Reapply the current skin after population; do not advance/seek animation.
+    if(!s.characterPhysics.characters().empty()) {
+        if(s.dynamic())
+            s.displayPose(s.characterPhysics.readPoses(s.referencePoses,s.ordinal));
+        else s.displayPose(s.referencePoses);
+    }
+    return true;
 }
 void RtxView::moveDrag(const Camera::Ray &ray)
 {

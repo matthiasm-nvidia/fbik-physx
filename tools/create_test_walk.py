@@ -5,13 +5,14 @@ only needs the generated USD clip. Source provenance: resources/animations/READM
 """
 from pathlib import Path
 from statistics import median
+import argparse
 import math
 from pxr import Gf, Usd, UsdGeom, UsdSkel, Vt
 
 ROOT = Path(__file__).resolve().parents[1]
 FPS = 60
 START, STOP, END = 1.25, 6.75, 8.0
-TRAVEL_SPEED = 0.65  # metres/second, matching basic_walk.usda and two_characters.usda
+TRAVEL_SPEED = 0.65  # metres/second, matching basic_walk.usda and three_characters.usda
 SOURCE_FPS, CYCLE = 30, 40
 
 
@@ -32,7 +33,10 @@ def smooth(value):
     return value * value * (3 - 2 * value)
 
 
-def main():
+def main(*, hanging=False):
+    stop, end = (14.75, 16.0) if hanging else (STOP, END)
+    travel_speed = 8.0 / (stop - START) if hanging else TRAVEL_SPEED
+    filename = 'soma_hanging_walk.usdc' if hanging else 'soma_walk.usda'
     source = Usd.Stage.Open(str(ROOT / 'resources/animations/quaternius_walk.usdc'))
     src_skel = UsdSkel.Skeleton.Get(source, '/Source/Skeleton')
     src_anim = UsdSkel.Animation.Get(source, '/Source/Walk')
@@ -118,7 +122,7 @@ def main():
     if not speeds:
         raise RuntimeError('No stance samples for cadence calibration')
     natural_speed = median(speeds)
-    rate = TRAVEL_SPEED / natural_speed
+    rate = travel_speed / natural_speed
 
     inverse_bind = [m.GetInverse() for m in skel.GetBindTransformsAttr().Get()]
     meshes = [(cache.GetSkinningQuery(prim), UsdGeom.Mesh(prim).GetPointsAttr().Get())
@@ -138,17 +142,17 @@ def main():
     walk = Usd.Stage.CreateInMemory()
     walk.SetTimeCodesPerSecond(FPS)
     walk.SetStartTimeCode(0)
-    walk.SetEndTimeCode(int(END * FPS))
+    walk.SetEndTimeCode(int(end * FPS))
     anim = UsdSkel.Animation.Define(walk, '/Walk')
     walk.SetDefaultPrim(anim.GetPrim())
     anim.CreateJointsAttr(names)
     anim.CreateScalesAttr(scales)
     translations, rotations = anim.CreateTranslationsAttr(), anim.CreateRotationsAttr()
     previous = None
-    for frame in range(int(END * FPS) + 1):
+    for frame in range(int(end * FPS) + 1):
         seconds = frame / FPS
-        elapsed = max(0, min(seconds - START, STOP - START))
-        blend = smooth((seconds - START) / .4) * smooth((STOP - seconds) / .4)
+        elapsed = max(0, min(seconds - START, stop - START))
+        blend = smooth((seconds - START) / .4) * smooth((stop - seconds) / .4)
         animated, delta = retarget((elapsed * SOURCE_FPS * rate) % CYCLE)
         q = Vt.QuatfArray([Gf.Slerp(blend, a, b).GetNormalized() for a, b in zip(idle, animated)])
         if previous is not None:
@@ -163,9 +167,11 @@ def main():
     walk.GetRootLayer().customLayerData = {'source': 'Quaternius Walk_Loop, CC0-1.0',
                                           'retargetedBy': 'tools/create_test_walk.py',
                                           'sourcePlaybackRate': rate}
-    walk.GetRootLayer().Export(str(ROOT / 'resources/scenes/soma_walk.usda'))
+    walk.GetRootLayer().Export(str(ROOT / 'resources/scenes' / filename))
     print(f'Retargeted {len(mapping)} joints; stance speed {natural_speed:.3f} m/s; playback rate {rate:.3f}')
 
 
 if __name__ == '__main__':
-    main()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--hanging', action='store_true', help='Generate the 16-second hanging-box walk')
+    main(hanging=parser.parse_args().hanging)

@@ -41,6 +41,27 @@ from the bundled Quaternius Walk_Loop, retargeted onto SOMA. Source motion,
 licenses, and regeneration details are recorded in
 [the animation asset guide](../resources/animations/README.md).
 
+## ovactor example import
+
+Imported from `matthiasm-nvidia/fbik-physx` at commit
+`6b4f5b2a7c86b9188f0a6c6dd624a69110b8ced9` on 2026-11-02, including the local
+working-tree updates to `assets/soma.blend` and `assets/soma.usd` and the
+removal of `assets/soma_base_skel_minimal_no_root.usd`. Source, tests, assets,
+and pinned dependency definitions are preserved. Downloaded SDKs, build output,
+caches, and Git metadata are not part of the import.
+
+Import-only adjustments add repository navigation and preserve vendored bytes
+through local Git attributes. Trailing blank lines were removed from
+`src/viewer/Skinning.cpp`, `resources/scenes/soma_walk.usda`, and
+`tests/data/characters.usda` for diff hygiene; their contents and behavior
+are otherwise unchanged.
+
+Owned source and scripts receive the parent repository's NVIDIA legal headers;
+existing notices in `CameraMath.h` and `MeshTools/Vec.h` are retained.
+The walk-generation helper is formatted with the parent's Ruff configuration
+and makes the existing truncating `zip` behavior explicit with `strict=False`.
+Bundled GLFW and ImGui files remain byte-identical to the source project.
+
 ## Hanging-box scene
 
 `resources/scenes/hanging_boxes.usda` adapts the scene and geometry parameters
@@ -96,3 +117,12 @@ Viewer controls and optional USD response attributes retain overrides across Res
 The former two-character demo becomes `three_characters.usda`, with stiffness
 25/400/1600 and damping ratio 1. It references the existing SOMA and walk assets;
 source assets and bundled libraries remain unchanged.
+
+## Standalone feature restoration
+
+Later module, viewer, scene and test improvements were restored from
+`NVIDIA-Omniverse/ovactor-internal` branch `codex/import-fbik-physx`, commit
+`6a343281`, under `examples/native/fbik-physx/`. The standalone baseline was
+`6b4f5b2`. The port preserves those source notices and this repository's pinned
+SDK versions; ovactor repository metadata and unrelated assets are excluded.
+The project overview is adapted to this standalone repository.

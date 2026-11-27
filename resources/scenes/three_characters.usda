@@ -1,0 +1,84 @@
+#usda 1.0
+(
+    defaultPrim = "World"
+    metersPerUnit = 1
+    kilogramsPerUnit = 1
+    upAxis = "Y"
+    startTimeCode = 0
+    endTimeCode = 480
+    timeCodesPerSecond = 60
+)
+
+# Compare soft (25), medium (400), and stiff (1600) responses with damping ratio 1.
+# Reuse the walk clip, ground, box pile and shared physics scene.
+def Xform "World" (
+    prepend references = @basic_walk.usda@</World>
+)
+{
+    over "Camera"
+    {
+        matrix4d xformOp:transform = ((0.74740932, 0.00000000, -0.66436384, 0.00000000), (-0.24600327, 0.92891861, -0.27675368, 0.00000000), (0.61713994, 0.37028396, 0.69428243, 0.00000000), (6.00000000, 4.60000000, 6.00000000, 1.00000000))
+    }
+
+    over "Character" {
+        over "Soma" {
+            custom float fbik:poseStiffness = 25
+            custom float fbik:poseDampingRatio = 1
+        }
+    }
+
+    # A separate SkelRoot under this placement gives the second copy its own
+    # skinning, bone bodies and joints while all three use the same animation clock.
+    def Xform "Character2"
+    {
+        double3 xformOp:translate = (2, 0, -1.5)
+        double3 xformOp:translate.timeSamples = {
+            0: (2, 0, -1.5),
+            75: (2, 0, -1.5),
+            405: (-1.575, 0, -1.5),
+            480: (-1.575, 0, -1.5),
+        }
+        float xformOp:rotateY = -90
+        double3 xformOp:scale = (0.01, 0.01, 0.01)
+        uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateY", "xformOp:scale"]
+
+        def "Soma" (
+            prepend references = @soma.usd@</OUTPUT>
+        )
+        {
+            custom float fbik:poseStiffness = 400
+            custom float fbik:poseDampingRatio = 1
+            over "c_skeleton_grp" {
+                over "Root" {
+                    rel skel:animationSource = </World/Walk>
+                }
+            }
+        }
+    }
+    def Xform "Character3"
+    {
+        double3 xformOp:translate = (2, 0, 1.5)
+        double3 xformOp:translate.timeSamples = {
+            0: (2, 0, 1.5),
+            75: (2, 0, 1.5),
+            405: (-1.575, 0, 1.5),
+            480: (-1.575, 0, 1.5),
+        }
+        float xformOp:rotateY = -90
+        double3 xformOp:scale = (0.01, 0.01, 0.01)
+        uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateY", "xformOp:scale"]
+
+        def "Soma" (
+            prepend references = @soma.usd@</OUTPUT>
+        )
+        {
+            custom float fbik:poseStiffness = 1600
+            custom float fbik:poseDampingRatio = 1
+            over "c_skeleton_grp" {
+                over "Root" {
+                    rel skel:animationSource = </World/Walk>
+                }
+            }
+        }
+    }
+}

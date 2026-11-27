@@ -1,3 +1,13 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: LicenseRef-NvidiaProprietary
+//
+// NVIDIA CORPORATION, its affiliates and licensors retain all intellectual
+// property and proprietary rights in and to this material, related
+// documentation and any modifications thereto. Any use, reproduction,
+// disclosure or distribution of this material and related documentation
+// without an express license agreement from NVIDIA CORPORATION or
+// its affiliates is strictly prohibited.
+
 #include "JointSetup.h"
 #include <algorithm>
 #include <cctype>
@@ -171,7 +181,7 @@ Setup setup(const Skeleton &sk, const std::vector<Matrix> &rest, const Character
         result.childFrame=basis(axis,lower); // Retains the initial bend; straight is zero.
         int armSide=side(boneName(sk.names[j]));
         if (!armSide) armSide=upper.dot(frame.right)>=0 ? 1 : -1;
-        result.limits.hinge=true;
+        result.limits.kind=Kind::Hinge;
         // About character-right, a negative rotation takes a downward shin
         // away from forward (knee flexion). A positive rotation hyperextends it.
         result.limits.lower=knee ? -60.f : (armSide<0 ? -120.f : 0.f);
@@ -179,9 +189,9 @@ Setup setup(const Skeleton &sk, const std::vector<Matrix> &rest, const Character
         result.limits.swing=0;
     }
     else {
-        if (has(name,"head")) result.limits={false,-20,20,30};
-        else if (has(name,"arm") && !has(parent,"arm")) result.limits={false,-60,60,100};
-        else if (has(name,"leg") && !has(parent,"leg")) result.limits={false,-30,30,60};
+        if (has(name,"head")) result.limits={Kind::Ball,-20,20,30};
+        else if (has(name,"arm") && !has(parent,"arm")) result.limits={Kind::Ball,-60,60,100};
+        else if (has(name,"leg") && !has(parent,"leg")) result.limits={Kind::Ball,-30,30,60};
         const Vec3 longitudinal=has(name,"head") ? upper : lower;
         result.parentFrame=result.childFrame=basis(longitudinal,frame.up);
     }

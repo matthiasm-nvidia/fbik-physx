@@ -1,0 +1,61 @@
+#usda 1.0
+(
+    defaultPrim = "World"
+    metersPerUnit = 1
+    kilogramsPerUnit = 1
+    upAxis = "Y"
+    startTimeCode = 0
+    endTimeCode = 480
+    timeCodesPerSecond = 60
+)
+
+# Identical rigs, poses and heights. Select Ragdoll to compare their angular limits.
+# The setting belongs to each SkelRoot and is consumed when FBIK builds its joints.
+def Xform "World" (prepend references = @basic_walk.usda@</World>)
+{
+    over "Character" (active = false) {}
+    over "Box" (active = false) {}
+    over "BoxPile" (active = false) {}
+
+    over "Camera"
+    {
+        matrix4d xformOp:transform = ((0, 0, -1, 0), (-0.39391930, 0.91914503, 0, 0), (0.91914503, 0.39391930, 0, 0), (7, 4, 0, 1))
+        float focalLength = 24
+    }
+
+    # Left in the authored camera: normal angular limits.
+    def Xform "WithLimits"
+    {
+        double3 xformOp:translate = (0, 0.8, 1.5)
+        float xformOp:rotateY = -90
+        double3 xformOp:scale = (0.01, 0.01, 0.01)
+        uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateY", "xformOp:scale"]
+        def "Soma" (prepend references = @soma.usd@</OUTPUT>)
+        {
+            custom bool fbik:jointLimitsEnabled = true
+            over "c_skeleton_grp" {
+                over "Root" {
+                    rel skel:animationSource = </World/Walk>
+                }
+            }
+        }
+    }
+
+    # Right in the authored camera: free hinge rotation, swing and twist.
+    def Xform "WithoutLimits"
+    {
+        double3 xformOp:translate = (0, 0.8, -1.5)
+        float xformOp:rotateY = -90
+        double3 xformOp:scale = (0.01, 0.01, 0.01)
+        uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateY", "xformOp:scale"]
+        def "Soma" (prepend references = @soma.usd@</OUTPUT>)
+        {
+            custom bool fbik:jointLimitsEnabled = false
+            over "c_skeleton_grp" {
+                over "Root" {
+                    rel skel:animationSource = </World/Walk>
+                }
+            }
+        }
+    }
+}

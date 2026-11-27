@@ -1,0 +1,174 @@
+#usda 1.0
+(
+    customLayerData = {
+        string adaptation = "SOMA, calibrated 16-second walk, native PhysX spherical joints; equal 1.25 x 0.73 x 0.2 m boxes with bottoms at 1.33 m; second box density 5000 kg/m3, third 100 kg/m3; dynamic boxes initially rotated 90 degrees about X around unchanged suspension anchors"
+        string source = "fbik hanging_boxes.usda, commit 04a389bc955187bbec8e7bc7ad73758ba5018ac7"
+    }
+    defaultPrim = "World"
+    endTimeCode = 960
+    kilogramsPerUnit = 1
+    metersPerUnit = 1
+    startTimeCode = 0
+    timeCodesPerSecond = 60
+    upAxis = "Y"
+)
+
+def Xform "World"
+{
+    def Camera "Camera"
+    {
+        float2 clippingRange = (0.01, 1000)
+        float focalLength = 24
+        float horizontalAperture = 20.955
+        float verticalAperture = 15.2908
+        matrix4d xformOp:transform = ( (0.6585046078685182, 0, 0.7525766947068779, -0), (0.2533270002374901, 0.9416431258827758, -0.22166112520780384, 0), (-0.7086586712703119, 0.33661286885339814, 0.6200763373615228, 0), (-8.000000000000002, 5.000000000000001, 8, 1) )
+        uniform token[] xformOpOrder = ["xformOp:transform"]
+    }
+
+    def Xform "Character"
+    {
+        float3 xformOp:scale = (0.01, 0.01, 0.01)
+        double3 xformOp:translate = (0, 0, -3)
+        double3 xformOp:translate.timeSamples = {
+            0: (0, 0, -3),
+            75: (0, 0, -3),
+            885: (0, 0, 5),
+            960: (0, 0, 5),
+        }
+        uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:scale"]
+
+        def "Soma" (
+            prepend references = @soma.usd@</OUTPUT>
+        )
+        {
+            over "c_skeleton_grp"
+            {
+                over "Root"
+                {
+                    custom rel skel:animationSource = </World/Walk>
+                }
+            }
+        }
+    }
+
+    def SkelAnimation "Walk" (
+        prepend references = @soma_hanging_walk.usdc@</Walk>
+    )
+    {
+    }
+
+    def PhysicsScene "PhysicsScene" (
+        prepend apiSchemas = ["PhysxSceneAPI"]
+    )
+    {
+        vector3f physics:gravityDirection = (0, -1, 0)
+        float physics:gravityMagnitude = 9.81
+        custom token physxScene:broadphaseType = "MBP"
+        custom bool physxScene:enableGPUDynamics = 0
+    }
+
+    def Material "BoxMaterial" (
+        prepend apiSchemas = ["PhysicsMaterialAPI"]
+    )
+    {
+        float physics:dynamicFriction = 0.7
+        float physics:restitution = 0
+        float physics:staticFriction = 0.7
+    }
+
+    def Cube "Floor" (
+        prepend apiSchemas = ["PhysicsCollisionAPI", "MaterialBindingAPI"]
+    )
+    {
+        rel material:binding:physics = </World/BoxMaterial>
+        color3f[] primvars:displayColor = [(0.22, 0.26, 0.3)]
+        double size = 1
+        float3 xformOp:scale = (4, 0.2, 10)
+        double3 xformOp:translate = (0, -0.1, 1)
+        uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:scale"]
+    }
+
+    def Cube "Obstacle1" (
+        prepend apiSchemas = ["PhysicsCollisionAPI", "MaterialBindingAPI"]
+    )
+    {
+        rel material:binding:physics = </World/BoxMaterial>
+        color3f[] primvars:displayColor = [(0.82, 0.36, 0.09)]
+        double size = 1
+        float3 xformOp:scale = (1.25, 0.73, 0.2)
+        double3 xformOp:translate = (0, 1.695, -1.1)
+        uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:scale"]
+    }
+
+    def Xform "SwingBoxHeavy" (
+        prepend apiSchemas = ["PhysicsRigidBodyAPI", "PhysicsMassAPI", "PhysxRigidBodyAPI"]
+    )
+    {
+        float physics:density = 5000
+        float physics:mass = 912.5
+        bool physics:rigidBodyEnabled = 1
+        custom int physxRigidBody:solverPositionIterationCount = 32
+        custom int physxRigidBody:solverVelocityIterationCount = 4
+        double3 xformOp:translate = (0, 2.06, 1.035)
+        float xformOp:rotateX = 90
+        uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateX"]
+
+        def Cube "Geometry" (
+            prepend apiSchemas = ["PhysicsCollisionAPI", "MaterialBindingAPI"]
+        )
+        {
+            rel material:binding:physics = </World/BoxMaterial>
+            color3f[] primvars:displayColor = [(0.12, 0.3, 0.8)]
+            double size = 1
+            float3 xformOp:scale = (1.25, 0.73, 0.2)
+            uniform token[] xformOpOrder = ["xformOp:scale"]
+        }
+    }
+
+    def PhysicsSphericalJoint "HeavyAnchor"
+    {
+        rel physics:body1 = </World/SwingBoxHeavy>
+        float physics:coneAngle0Limit = -1
+        float physics:coneAngle1Limit = -1
+        uniform bool physics:excludeFromArticulation = 1
+        bool physics:jointEnabled = 1
+        point3f physics:localPos0 = (0, 2.06, 1.4)
+        point3f physics:localPos1 = (0, 0.365, 0)
+    }
+
+    def Xform "SwingBoxLight" (
+        prepend apiSchemas = ["PhysicsRigidBodyAPI", "PhysicsMassAPI", "PhysxRigidBodyAPI"]
+    )
+    {
+        float physics:density = 100
+        float physics:mass = 18.25
+        bool physics:rigidBodyEnabled = 1
+        custom int physxRigidBody:solverPositionIterationCount = 32
+        custom int physxRigidBody:solverVelocityIterationCount = 4
+        double3 xformOp:translate = (0, 2.06, 3.535)
+        float xformOp:rotateX = 90
+        uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateX"]
+
+        def Cube "Geometry" (
+            prepend apiSchemas = ["PhysicsCollisionAPI", "MaterialBindingAPI"]
+        )
+        {
+            rel material:binding:physics = </World/BoxMaterial>
+            color3f[] primvars:displayColor = [(0.12, 0.7, 0.8)]
+            double size = 1
+            float3 xformOp:scale = (1.25, 0.73, 0.2)
+            uniform token[] xformOpOrder = ["xformOp:scale"]
+        }
+    }
+
+    def PhysicsSphericalJoint "LightAnchor"
+    {
+        rel physics:body1 = </World/SwingBoxLight>
+        float physics:coneAngle0Limit = -1
+        float physics:coneAngle1Limit = -1
+        uniform bool physics:excludeFromArticulation = 1
+        bool physics:jointEnabled = 1
+        point3f physics:localPos0 = (0, 2.06, 3.9)
+        point3f physics:localPos1 = (0, 0.365, 0)
+    }
+}

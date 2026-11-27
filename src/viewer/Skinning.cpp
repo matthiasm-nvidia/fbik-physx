@@ -1,3 +1,13 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: LicenseRef-NvidiaProprietary
+//
+// NVIDIA CORPORATION, its affiliates and licensors retain all intellectual
+// property and proprietary rights in and to this material, related
+// documentation and any modifications thereto. Any use, reproduction,
+// disclosure or distribution of this material and related documentation
+// without an express license agreement from NVIDIA CORPORATION or
+// its affiliates is strictly prohibited.
+
 #include "Skinning.h"
 #include "SkeletonPose.h"
 #include <ovx/path_dictionary/path_dictionary_utils.h>
@@ -132,4 +142,3 @@ void Skinning::update(const std::vector<fbik::Pose> &poses,ovstage_ordinal_t &or
     stage::seal(impl->stage,ordinal);
 }
 }
-

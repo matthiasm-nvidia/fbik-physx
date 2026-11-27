@@ -1,3 +1,13 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: LicenseRef-NvidiaProprietary
+#
+# NVIDIA CORPORATION, its affiliates and licensors retain all intellectual
+# property and proprietary rights in and to this material, related
+# documentation and any modifications thereto. Any use, reproduction,
+# disclosure or distribution of this material and related documentation
+# without an express license agreement from NVIDIA CORPORATION or
+# its affiliates is strictly prohibited.
+
 cmake_minimum_required(VERSION 3.20)
 project(fbik_physx VERSION 0.1.0 LANGUAGES C CXX)
 
@@ -71,6 +81,9 @@ if(BUILD_TESTING)
     add_test(NAME recent_files COMMAND recent_files_tests "${CMAKE_CURRENT_BINARY_DIR}/recent-tests-$<CONFIG>")
     add_test(NAME viewer_help COMMAND fbik_viewer --help)
     add_test(NAME viewer_invalid_argument COMMAND fbik_viewer --unknown)
+    set_tests_properties(recent_files viewer_help viewer_invalid_argument
+        PROPERTIES LABELS "smoke;quick;standard")
+    set_tests_properties(movie_recorder PROPERTIES LABELS "quick;standard")
     set_tests_properties(viewer_invalid_argument PROPERTIES WILL_FAIL TRUE)
     option(VIEWER_TEST_RTX "Build and register the GPU viewer smoke test" OFF)
     if(VIEWER_TEST_RTX)
@@ -111,7 +124,7 @@ if(BUILD_TESTING)
     target_link_libraries(physics_tests PRIVATE viewer_core)
     add_dependencies(physics_tests viewer_runtime)
     add_test(NAME physics COMMAND physics_tests "${CMAKE_CURRENT_SOURCE_DIR}")
-    set_tests_properties(physics PROPERTIES TIMEOUT 120 RUN_SERIAL TRUE)
+    set_tests_properties(physics PROPERTIES TIMEOUT 120 RUN_SERIAL TRUE LABELS "quick;standard")
 endif()
 
 if(BUILD_TESTING)
@@ -121,5 +134,6 @@ if(BUILD_TESTING)
     target_compile_definitions(fbik_tests PRIVATE NDEBUG) # Match the shipped PhysX release ABI.
     add_dependencies(fbik_tests viewer_runtime)
     add_test(NAME fbik COMMAND fbik_tests "${CMAKE_CURRENT_SOURCE_DIR}")
+    # The broad native character suite and GPU viewer remain full-suite checks.
     set_tests_properties(fbik PROPERTIES TIMEOUT 120 RUN_SERIAL TRUE)
 endif()

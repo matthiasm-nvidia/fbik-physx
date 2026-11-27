@@ -1,7 +1,18 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: LicenseRef-NvidiaProprietary
+//
+// NVIDIA CORPORATION, its affiliates and licensors retain all intellectual
+// property and proprietary rights in and to this material, related
+// documentation and any modifications thereto. Any use, reproduction,
+// disclosure or distribution of this material and related documentation
+// without an express license agreement from NVIDIA CORPORATION or
+// its affiliates is strictly prohibited.
+
 #include "PhysicsSimulation.h"
 #include <ovphysx/experimental/OvStageOutput.hpp>
 #include <extensions/PxD6Joint.h>
 #include <PxRigidDynamic.h>
+#include <foundation/PxMathUtils.h>
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -11,6 +22,7 @@
 #include <iomanip>
 #include <locale>
 #include <set>
+#include <optional>
 
 namespace viewer
 {
@@ -158,6 +170,7 @@ PhysicsRuntime::~PhysicsRuntime() { ovphysx_shutdown(); }
 struct PhysicsSimulation::Impl
 {
     ovstage_instance_t *stage;
+    ovstage_ordinal_t controlOrdinal = 0;
     ovphysx_handle_t handle = OVPHYSX_INVALID_HANDLE;
     std::unique_ptr<ovphysx::utils::OvStageOutputCache> cache;
     std::map<std::string, Matrix> initial;
@@ -166,20 +179,44 @@ struct PhysicsSimulation::Impl
     std::set<std::string> quasiStatic;
     std::map<std::string,float> swingCones;
     struct FollowDrive {
-        std::string joint;
+        std::string joint, character;
+        fbik::FollowSettings settings;
         physx::PxTransform target{physx::PxIdentity}, previous{physx::PxIdentity};
         bool enabled = false;
     };
     std::map<std::string,FollowDrive> followDrives;
     fbik::FollowSettings followSettings;
+    std::map<std::string,std::optional<fbik::FollowSettings>> characterSettings;
     stage::Query targetsQuery, localsQuery, transformsQuery;
     std::vector<std::string> targetPaths;
     std::vector<Matrix> targetLocals, targetWorlds, localTransforms;
+    struct Projectile { std::string path; ovstage_population_usd_reference_handle_t layer; };
+    std::vector<Projectile> projectiles;
+    std::vector<Contact> contacts;
+    size_t nextProjectile=0;
+    double metersPerUnit=.01, kilogramsPerUnit=1;
     std::string jointPath;
     ovstage_population_usd_reference_handle_t jointLayer{};
     bool hasJointLayer = false, activeDrag = false, stepped = false, pendingOutput = false;
     float dragDepth = 0;
     Vec3 target{0, 0, 0};
+    std::optional<ovphysx_scene_query_hit_t> raycast(Vec3 origin, Vec3 direction)
+    {
+        direction = normalized(direction);
+        if (!std::isfinite(origin.x) || !std::isfinite(origin.y) || !std::isfinite(origin.z))
+            throw std::runtime_error("Invalid picking ray origin.");
+        if (!stepped)
+        {
+            // Query initialization must not solve joints away from the displayed
+            // pose or retain velocities from the hidden initialization step.
+            realizeJoints(controlOrdinal);
+        }
+        const float from[] = {origin.x, origin.y, origin.z}, ray[] = {direction.x, direction.y, direction.z};
+        const ovphysx_scene_query_hit_t *hits = nullptr;
+        uint32_t count = 0;
+        check(ovphysx_raycast(handle, from, ray, 1e8f, false, OVPHYSX_SCENE_QUERY_MODE_CLOSEST, &hits, &count));
+        return count ? std::optional<ovphysx_scene_query_hit_t>(hits[0]) : std::nullopt;
+    }
     void refreshFollow(const viewer::stage::Snapshot &state)
     {
         for (auto &[body,drive]:followDrives) {
@@ -214,7 +251,7 @@ struct PhysicsSimulation::Impl
                 joint->setMotion(physx::PxD6Axis::Enum(axis),physx::PxD6Motion::eFREE);
             joint->setLocalPose(physx::PxJointActorIndex::eACTOR0,physx::PxTransform(physx::PxIdentity));
             joint->setLocalPose(physx::PxJointActorIndex::eACTOR1,physx::PxTransform(physx::PxIdentity));
-            const physx::PxD6JointDrive spring(followSettings.stiffness,followSettings.damping,PX_MAX_F32,true);
+            const physx::PxD6JointDrive spring(drive.settings.stiffness,drive.settings.damping,PX_MAX_F32,true);
             for (const auto axis:{physx::PxD6Drive::eX,physx::PxD6Drive::eY,physx::PxD6Drive::eZ})
                 joint->setDrive(axis,spring);
             if (joint->getAngularDriveConfig()!=physx::PxD6AngularDriveConfig::eSLERP)
@@ -305,9 +342,26 @@ struct PhysicsSimulation::Impl
         ovstage_ordinal_range_t range{};
         range.end_ordinal = ordinal; // Single input batch; never includes physics output.
         check(ovphysx_update_from_ovstage(handle, range));
+        controlOrdinal=ordinal;
         // Control/layer edits may recreate joints. Reacquire pointers instead of
         // retaining native objects across population changes.
         if (refreshCones) configureCones(ordinal);
+    }
+    void refreshQueries(const stage::Snapshot &snapshot)
+    {
+        std::vector<std::string> localPaths;
+        std::set<std::string> readPaths;
+        for(const auto &[path,value]:initial) {
+            localPaths.push_back(path);
+            for(auto ancestor=path;!ancestor.empty();ancestor=ancestor.substr(0,ancestor.find_last_of('/')))
+                if(snapshot.count(ancestor)) readPaths.insert(ancestor);
+        }
+        for(const auto &[path,value]:childLocals) localPaths.push_back(path);
+        localsQuery.init(stage,localPaths);
+        transformsQuery.init(stage,{readPaths.begin(),readPaths.end()},
+                             {"omni:xform","omni:fabric:worldMatrix","omni:resetXformStack"});
+        localTransforms.reserve(localPaths.size());
+        if(cache) cache->refresh();
     }
     explicit Impl(ovstage_instance_t *s) : stage(s) {}
     void destroy()
@@ -325,11 +379,26 @@ struct PhysicsSimulation::Impl
 
 PhysicsSimulation::PhysicsSimulation(ovstage_instance_t *s, ovstage_ordinal_t ordinal) : impl(std::make_unique<Impl>(s))
 {
+    impl->controlOrdinal=ordinal;
     const auto snapshot = stage::read(s, ordinal, {"omni:xform", "omni:fabric:worldMatrix", "physics:rigidBodyEnabled",
-        "physics:kinematicEnabled", "fbik:swingLimit", "fbik:quasiStatic", "fbik:followBody", "physics:jointEnabled"});
+        "physics:kinematicEnabled", "fbik:swingLimit", "fbik:quasiStatic", "fbik:followBody", "fbik:followCharacter", "physics:jointEnabled",
+        "usd-metadata:metersPerUnit","usd-metadata:kilogramsPerUnit"});
+    if(const auto root=snapshot.find("/");root!=snapshot.end()) {
+        const auto units=root->second.find("usd-metadata:metersPerUnit");
+        if(units!=root->second.end() && !units->second.numbers.empty()) impl->metersPerUnit=units->second.numbers[0];
+        const auto massUnits=root->second.find("usd-metadata:kilogramsPerUnit");
+        if(massUnits!=root->second.end() && !massUnits->second.numbers.empty()) impl->kilogramsPerUnit=massUnits->second.numbers[0];
+    }
+    if(!std::isfinite(impl->metersPerUnit) || impl->metersPerUnit<=0 ||
+       !std::isfinite(impl->kilogramsPerUnit) || impl->kilogramsPerUnit<=0)
+        throw std::runtime_error("Invalid stage units.");
     for (const auto &[path,prim]:snapshot) if (const auto it=prim.find("fbik:followBody");it!=prim.end()) {
         if (it->second.paths.size()!=1) throw std::runtime_error("Invalid follow joint: "+path);
-        Impl::FollowDrive drive;drive.joint=path;
+        const auto owner=prim.find("fbik:followCharacter");
+        if(owner==prim.end() || owner->second.paths.size()!=1)
+            throw std::runtime_error("Follow joint requires one character owner: "+path);
+        Impl::FollowDrive drive;drive.joint=path;drive.character=owner->second.paths[0];
+        impl->characterSettings.emplace(drive.character,std::nullopt);
         impl->followDrives.emplace(it->second.paths[0],drive);
     }
     impl->refreshFollow(snapshot);
@@ -356,20 +425,8 @@ PhysicsSimulation::PhysicsSimulation(ovstage_instance_t *s, ovstage_ordinal_t or
             for (const auto &[body, transform] : impl->initial)
                 if (path.rfind(body + "/", 0) == 0)
                 { impl->childLocals.emplace(path, matrix(prim, "omni:xform")); break; }
-    if (impl->initial.empty())
-        throw std::runtime_error("This USD contains no enabled rigid bodies to simulate.");
-    std::vector<std::string> localPaths;
-    std::set<std::string> readPaths;
-    for (const auto &[path, value] : impl->initial) {
-        localPaths.push_back(path);
-        for (auto ancestor = path; !ancestor.empty(); ancestor = ancestor.substr(0, ancestor.find_last_of('/')))
-            if (snapshot.count(ancestor)) readPaths.insert(ancestor);
-    }
-    for (const auto &[path, value] : impl->childLocals) localPaths.push_back(path);
-    impl->localsQuery.init(s, localPaths);
-    impl->transformsQuery.init(s, {readPaths.begin(), readPaths.end()},
-                              {"omni:xform", "omni:fabric:worldMatrix", "omni:resetXformStack"});
-    impl->localTransforms.reserve(localPaths.size());
+    // An initially static scene can acquire its first rigid body through shooting.
+    impl->refreshQueries(snapshot);
     ovphysx_create_args args = OVPHYSX_CREATE_ARGS_DEFAULT;
     check(ovphysx_create_instance(&args, &impl->handle));
     check(ovphysx_attach_ovstage(impl->handle, s, ordinal));
@@ -417,6 +474,7 @@ void PhysicsSimulation::setKinematicTargets(const std::vector<fbik::BodyTarget> 
     ++ordinal; // Only this control ordinal is drained; animation and physics output stay separate.
     impl->targetsQuery.writeTransforms(ordinal, impl->targetLocals, &impl->targetWorlds);
     impl->drain(ordinal); // CPU ovphysx converts transform edits to setKinematicTarget, not teleportation.
+    impl->pendingOutput = true; // Sampling can also move parents of dynamic characters.
 }
 
 void PhysicsSimulation::setFollowTargets(const std::vector<fbik::BodyTarget> &targets, bool discontinuity)
@@ -444,6 +502,23 @@ void PhysicsSimulation::setFollowSettings(const fbik::FollowSettings &settings)
         !std::isfinite(settings.damping) || settings.damping<0)
         throw std::runtime_error("Follow stiffness and damping must be finite and nonnegative.");
     impl->followSettings=settings;
+    for(auto &[body,drive]:impl->followDrives)
+        if(!impl->characterSettings.at(drive.character)) drive.settings=settings;
+}
+void PhysicsSimulation::setCharacterResponse(const std::string &path,const fbik::PoseResponse &response)
+{
+    const auto gains=response.driveSettings();
+    const auto character=impl->characterSettings.find(path);
+    if(character==impl->characterSettings.end()) throw std::runtime_error("Unknown response character: "+path);
+    character->second=gains;
+    for(auto &[body,drive]:impl->followDrives) if(drive.character==path) drive.settings=gains;
+}
+void PhysicsSimulation::clearCharacterResponse(const std::string &path)
+{
+    const auto character=impl->characterSettings.find(path);
+    if(character==impl->characterSettings.end()) throw std::runtime_error("Unknown response character: "+path);
+    character->second.reset();
+    for(auto &[body,drive]:impl->followDrives) if(drive.character==path) drive.settings=impl->followSettings;
 }
 
 void PhysicsSimulation::step(ovstage_ordinal_t &ordinal, bool publishOutput)
@@ -459,12 +534,62 @@ void PhysicsSimulation::step(ovstage_ordinal_t &ordinal, bool publishOutput)
     // Let constraints and contacts correct positions during the tick, but keep
     // neither incoming momentum nor solver-generated velocities between ticks.
     clearVelocities();
-    check(ovphysx_step_sync(impl->handle, timeStep));
+    // Follow springs compete with contacts and skeletal constraints. Resolve them
+    // at 240 Hz while retaining the viewer's 60 Hz animation/control tick.
+    const bool following=std::any_of(impl->followDrives.begin(),impl->followDrives.end(),
+        [](const auto &entry) { return entry.second.enabled; });
+    const int substeps=following ? 4 : 1;
+    struct KinematicMotion {
+        physx::PxRigidDynamic *body;
+        physx::PxTransform start, target;
+    };
+    std::vector<KinematicMotion> motions;
+    if(substeps>1) for(const auto &path:impl->kinematic) {
+        void *pointer=nullptr;
+        check(ovphysx_get_physx_ptr(impl->handle,{path.c_str(),path.size()},OVPHYSX_PHYSX_TYPE_ACTOR,&pointer));
+        auto *body=pointer ? static_cast<physx::PxRigidActor*>(pointer)->is<physx::PxRigidDynamic>() : nullptr;
+        physx::PxTransform target;
+        if(body && body->getKinematicTarget(target)) motions.push_back({body,body->getGlobalPose(),target});
+    }
+    impl->contacts.clear();
+    for (int substep=0;substep<substeps;++substep) {
+        // A kinematic target is consumed by the next native step. Spread mixed-mode
+        // character motion over the whole tick instead of imparting 4x contact velocity.
+        const float fraction=float(substep+1)/substeps;
+        for(const auto &motion:motions)
+            motion.body->setKinematicTarget(physx::PxTransform(
+                motion.start.p+(motion.target.p-motion.start.p)*fraction,
+                physx::PxSlerp(fraction,motion.start.q,motion.target.q)));
+        check(ovphysx_step_sync(impl->handle, timeStep/substeps));
+        const ovphysx_contact_event_header_t *headers = nullptr;
+        const ovphysx_contact_point_t *points = nullptr;
+        uint32_t headerCount = 0, pointCount = 0;
+        check(ovphysx_get_contact_report(impl->handle, &headers, &headerCount, &points, &pointCount, nullptr, nullptr));
+        for (uint32_t i = 0; i < headerCount; ++i) {
+            if (headers[i].type != 0) continue; // Contact found, not persisted/lost.
+            const uint64_t ids[] = {headers[i].actor0, headers[i].actor1};
+            ovphysx_string_t paths[2]{};
+            uint32_t count = 0;
+            check(ovphysx_scene_query_get_paths_from_ids(impl->handle, ids, 2, paths, 2, &count));
+            if (count == 2 && paths[0].length && paths[1].length)
+                impl->contacts.push_back({std::string(paths[0].ptr, paths[0].length),
+                                          std::string(paths[1].ptr, paths[1].length)});
+        }
+    }
     clearVelocities();
     impl->stepped = true;
     impl->pendingOutput = true;
     if (publishOutput) publish(ordinal);
 }
+
+const std::vector<PhysicsSimulation::Contact> &PhysicsSimulation::contacts() const { return impl->contacts; }
+bool PhysicsSimulation::isProjectile(const std::string &path) const
+{
+    return std::any_of(impl->projectiles.begin(), impl->projectiles.end(),
+                       [&](const auto &shot) { return shot.path == path; });
+}
+
+void PhysicsSimulation::invalidatePublishedPoses() { impl->pendingOutput = true; }
 
 void PhysicsSimulation::publish(ovstage_ordinal_t &ordinal)
 {
@@ -514,12 +639,22 @@ void PhysicsSimulation::stop(ovstage_ordinal_t &ordinal)
 {
     impl->destroy();
     impl->activeDrag = false;
+    const bool removeLayers=impl->hasJointLayer || !impl->projectiles.empty();
     if (impl->hasJointLayer)
     {
         populationWait(impl->stage, ovstage_population_remove_usd_reference(impl->stage, impl->jointLayer));
         impl->hasJointLayer = false;
-        populationWait(impl->stage, ovstage_population_apply_usd_changes(impl->stage, ++ordinal));
-        stage::seal(impl->stage, ordinal);
+    }
+    for(const auto &shot:impl->projectiles) {
+        populationWait(impl->stage,ovstage_population_remove_usd_reference(impl->stage,shot.layer));
+        impl->initial.erase(shot.path);
+    }
+    impl->projectiles.clear();
+    impl->contacts.clear();
+    if(removeLayers) {
+        populationWait(impl->stage,ovstage_population_apply_usd_changes(impl->stage,++ordinal));
+        stage::seal(impl->stage,ordinal);
+        impl->refreshQueries(stage::read(impl->stage,ordinal,{"omni:xform","omni:fabric:worldMatrix"}));
     }
     ++ordinal;
     impl->localTransforms.clear();
@@ -533,26 +668,80 @@ void PhysicsSimulation::stop(ovstage_ordinal_t &ordinal)
     stage::hierarchy(impl->stage, ordinal);
 }
 
+std::string PhysicsSimulation::shoot(Vec3 origin, Vec3 direction, ovstage_ordinal_t &ordinal)
+{
+    // Validate before publishing or changing the stage.
+    direction=normalized(direction);
+    if(!std::isfinite(origin.x) || !std::isfinite(origin.y) || !std::isfinite(origin.z))
+        throw std::runtime_error("Invalid projectile origin.");
+    const float speed=float(20/impl->metersPerUnit);
+    const float radius=float(.15/impl->metersPerUnit);
+    const float mass=float(5/impl->kilogramsPerUnit);
+    if(!std::isfinite(speed) || !std::isfinite(radius) || radius<=0 || !std::isfinite(mass) || mass<=0)
+        throw std::runtime_error("Projectile parameters are outside the supported stage scale.");
+    publish(ordinal);
+    const auto prims=stage::read(impl->stage,ordinal,{"usd-prim-type"});
+    std::string path;
+    do { path="/__FbikProjectile_"+std::to_string(impl->nextProjectile++); } while(prims.count(path));
+    const auto velocity=direction*speed;
+    std::ostringstream usd;usd.imbue(std::locale::classic());
+    usd << std::setprecision(9) << "#usda 1.0\ndef Sphere \"" << path.substr(1)
+        << "\" (prepend apiSchemas = [\"PhysicsCollisionAPI\",\"PhysicsRigidBodyAPI\",\"PhysicsMassAPI\",\"PhysxRigidBodyAPI\",\"PhysxContactReportAPI\"])\n{\n"
+        << "float physxContactReport:threshold = 0\n"
+        << "double radius = " << radius << '\n'
+        << "double3 xformOp:translate = (" << origin.x << ',' << origin.y << ',' << origin.z << ")\n"
+        << "uniform token[] xformOpOrder = [\"xformOp:translate\"]\n"
+        << "float3[] extent = [(" << -radius << ',' << -radius << ',' << -radius << "),("
+        << radius << ',' << radius << ',' << radius << ")]\n"
+        << "color3f[] primvars:displayColor = [(0.9,0.05,0.6)]\n"
+        << "bool physics:rigidBodyEnabled = true\nbool physics:kinematicEnabled = false\n"
+        << "bool physics:collisionEnabled = true\nfloat physics:mass = " << mass << '\n'
+        << "vector3f physics:velocity = (" << velocity.x << ',' << velocity.y << ',' << velocity.z << ")\n"
+        << "bool physxRigidBody:enableSpeculativeCCD = true\n}\n";
+    const auto content=usd.str();
+    Impl::Projectile shot{path,{}};
+    populationWait(impl->stage,ovstage_population_add_usd_reference_from_string(impl->stage,
+        stage::str(content.c_str()),stage::str("/"),&shot.layer));
+    impl->projectiles.push_back(shot);
+    try {
+        populationWait(impl->stage,ovstage_population_apply_usd_changes(impl->stage,++ordinal));
+        stage::seal(impl->stage,ordinal);stage::hierarchy(impl->stage,ordinal);
+        const auto snapshot=stage::read(impl->stage,ordinal,{"omni:xform","omni:fabric:worldMatrix"});
+        impl->initial.emplace(path,matrix(snapshot.at(path),"omni:xform"));
+        impl->refreshQueries(snapshot);
+        impl->drain(ordinal,true);
+        // Population/hierarchy refresh can overwrite published dynamic matrices.
+        // Restore native poses immediately, even when no tick was pending.
+        impl->pendingOutput=true;
+        publish(ordinal);
+    }
+    catch(...) {
+        populationWait(impl->stage,ovstage_population_remove_usd_reference(impl->stage,shot.layer));
+        impl->projectiles.pop_back();impl->initial.erase(path);
+        populationWait(impl->stage,ovstage_population_apply_usd_changes(impl->stage,++ordinal));
+        stage::seal(impl->stage,ordinal);stage::hierarchy(impl->stage,ordinal);
+        impl->refreshQueries(stage::read(impl->stage,ordinal,{"omni:xform","omni:fabric:worldMatrix"}));
+        impl->drain(ordinal,true);
+        throw;
+    }
+    return path;
+}
+
+std::optional<Vec3> PhysicsSimulation::pickPoint(Vec3 origin, Vec3 direction)
+{
+    const auto hit = impl->raycast(origin, direction);
+    if (!hit) return std::nullopt;
+    return Vec3(hit->position[0], hit->position[1], hit->position[2]);
+}
+
 bool PhysicsSimulation::beginDrag(Vec3 origin, Vec3 direction, ovstage_ordinal_t &ordinal)
 {
     publish(ordinal);
     endDrag(ordinal);
-    direction = normalized(direction);
-    if (!std::isfinite(origin.x) || !std::isfinite(origin.y) || !std::isfinite(origin.z))
-        throw std::runtime_error("Invalid picking ray origin.");
-    if (!impl->stepped)
-    {
-        // ovphysx creates queryable objects on the first step. Warm up with the
-        // same minimal timestep used by its tensor bindings, preserving the visible pose.
-        check(ovphysx_step_sync(impl->handle, 1e-9f));
-        impl->stepped = true;
-    }
-    const float from[] = {origin.x, origin.y, origin.z}, ray[] = {direction.x, direction.y, direction.z};
-    const ovphysx_scene_query_hit_t *hits = nullptr;
+    const auto picked = impl->raycast(origin, direction);
+    if (!picked) return false;
+    const auto hit = *picked;
     uint32_t count = 0;
-    check(ovphysx_raycast(impl->handle, from, ray, 1e8f, false, OVPHYSX_SCENE_QUERY_MODE_CLOSEST, &hits, &count));
-    if (!count) return false;
-    const auto hit = hits[0];
     ovphysx_string_t path{};
     check(ovphysx_scene_query_get_paths_from_ids(impl->handle, &hit.rigid_body, 1, &path, 1, &count));
     const std::string body(path.ptr ? path.ptr : "", path.length);
